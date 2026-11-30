@@ -78,6 +78,7 @@ export function buildAntigravityCommand(
       if (sub === "status") {
         if (!restStr) return { text: "usage: /antigravity status <conversationId>" };
         const conversationId = restStr;
+        if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) return { text: "invalid conversationId" };
         const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
         let stat: fs.Stats;
         try {
@@ -109,6 +110,7 @@ export function buildAntigravityCommand(
       if (sub === "reset") {
         if (!restStr) return { text: "usage: /antigravity reset <conversationId>" };
         const conversationId = restStr;
+        if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) return { text: "invalid conversationId" };
         const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
         if (!fs.existsSync(dbPath)) {
           return { text: `no agy state at ${dbPath} — already fresh` };

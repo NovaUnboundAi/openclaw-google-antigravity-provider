@@ -140,6 +140,8 @@ export function createAntigravityTools(
       const params = rawParams as ReadParamsType;
       const conversationId = params.conversationId.trim();
       if (!conversationId) throw new Error("conversationId is required");
+      // Joined into a filesystem path below: reject separators/dot-segments.
+      if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) throw new Error("invalid conversationId");
       const items = await readAntigravityConversationTranscript({
         dataDir,
         conversationId,
@@ -166,6 +168,8 @@ export function createAntigravityTools(
       const params = rawParams as ResetParamsType;
       const conversationId = params.conversationId.trim();
       if (!conversationId) throw new Error("conversationId is required");
+      // Joined into a filesystem path below: reject separators/dot-segments.
+      if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) throw new Error("invalid conversationId");
       const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
       const backupPath = `${dbPath}.reset-${Date.now()}.bak`;
       try {

@@ -795,6 +795,10 @@ that override when the SDK itself requires a patched npm version. This affects
 the development dependency tree, not the user's installed Gateway or plugin
 runtime. CI audits development and production dependencies together.
 
+## Known issues
+
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for open audit findings.
+
 ## License
 
 MIT

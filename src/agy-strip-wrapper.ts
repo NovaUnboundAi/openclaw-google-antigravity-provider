@@ -134,6 +134,10 @@ async function main(): Promise<never> {
       }
       await cleanup?.().catch(() => undefined);
       if (signal) {
+        // Our own handlers for these signals only forward to the (now dead)
+        // child, so re-raising without removing them was a no-op and the
+        // wrapper then exited 0 — a killed agy looked like a clean run.
+        process.removeAllListeners(signal);
         process.kill(process.pid, signal);
         return;
       }

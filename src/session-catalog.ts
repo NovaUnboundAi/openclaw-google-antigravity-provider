@@ -195,7 +195,9 @@ export function buildAntigravitySessionCatalog(params?: {
   const read = async (
     readParams: SessionCatalogReadProviderParams,
   ): Promise<LocalSessionsCatalogReadResult> => {
-    const conversationId = readParams.threadId?.trim();
+    const rawConversationId = readParams.threadId?.trim();
+    // Used in a filesystem path / CLI argument: ignore anything that is not a plain id.
+    const conversationId = rawConversationId && /^[A-Za-z0-9_-]+$/.test(rawConversationId) ? rawConversationId : undefined;
     if (!conversationId) {
       return {
         hostId: ANTIGRAVITY_SESSION_HOST_ID,
@@ -243,7 +245,9 @@ export function buildAntigravitySessionCatalog(params?: {
   const continueSession = async (
     continueParams: SessionCatalogContinueProviderParams,
   ): Promise<SessionCatalogContinueProviderResult> => {
-    const conversationId = continueParams.threadId?.trim();
+    const rawConversationId = continueParams.threadId?.trim();
+    // Used in a filesystem path / CLI argument: ignore anything that is not a plain id.
+    const conversationId = rawConversationId && /^[A-Za-z0-9_-]+$/.test(rawConversationId) ? rawConversationId : undefined;
     if (!conversationId) {
       throw new Error("google-antigravity-cli: continue requires a conversation id");
     }
