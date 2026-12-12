@@ -5,6 +5,8 @@
 // unknown / unhandled step types fall through to the schemaless walker in
 // session-catalog-sources.ts so nothing is silently dropped.
 
+import { readVarint } from "./session-catalog-protobuf.ts";
+
 export type DecodedStep =
   | {
       readonly kind: "userMessage";
@@ -46,21 +48,6 @@ type WireField = {
   readonly wire: number;
   readonly value: bigint | Uint8Array;
 };
-
-function readVarint(view: Uint8Array, offset: number): { value: bigint; next: number } | null {
-  let value = 0n;
-  let shift = 0n;
-  let next = offset;
-  while (next < view.length) {
-    const byte = view[next]!;
-    next += 1;
-    value |= BigInt(byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) return { value, next };
-    shift += 7n;
-    if (shift > 63n) return null;
-  }
-  return null;
-}
 
 // Parse one level of protobuf wire fields. Fields are returned in the order
 // they appear; a caller that needs a specific field uses `pickField` /

@@ -1,185 +1,104 @@
 import { describe, expect, it } from "vitest";
-import {
-  buildCrossProviderCatchUp,
-  extractMessageText,
-  findLastOwnAssistantIndex,
-  renderCatchUpMessage,
-} from "./session-continuity.js";
+import { buildCrossProviderCatchUp, defaultCatchUpMaxChars } from "./session-continuity.ts";
 
 const AGY = "google-antigravity-cli";
-
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 const assistant = (provider: string, text: string) => ({
   role: "assistant",
   provider,
   content: [{ type: "text", text }],
 });
-
-describe("extractMessageText", () => {
-  it("reads plain strings and text blocks, ignoring non-text content", () => {
-    expect(extractMessageText("hello")).toBe("hello");
-    expect(
-      extractMessageText([
-        { type: "thinking", thinking: "hidden" },
-        { type: "text", text: "visible" },
-        { type: "toolCall", name: "bash" },
-      ]),
-    ).toBe("visible");
-    expect(extractMessageText(undefined)).toBe("");
-  });
-});
-
-describe("renderCatchUpMessage", () => {
-  it("labels user, assistant and compaction summaries", () => {
-    expect(renderCatchUpMessage(user("hi"))).toBe("User: hi");
-    expect(renderCatchUpMessage(assistant("openrouter", "yo"))).toBe("Assistant: yo");
-    expect(
-      renderCatchUpMessage({ role: "compactionSummary", summary: "earlier stuff" }),
-    ).toBe("Compaction summary: earlier stuff");
-  });
-
-  it("drops tool traffic and empty messages", () => {
-    expect(renderCatchUpMessage({ role: "toolResult", content: "out" })).toBeUndefined();
-    expect(renderCatchUpMessage(user("   "))).toBeUndefined();
-  });
-});
-
-describe("findLastOwnAssistantIndex", () => {
-  it("finds our newest assistant turn and ignores other providers", () => {
-    const messages = [
-      user("a"),
-      assistant(AGY, "first"),
-      user("b"),
-      assistant("openrouter", "other"),
-    ];
-    expect(findLastOwnAssistantIndex(messages, AGY)).toBe(1);
-  });
-
-  it("returns -1 when this provider has never spoken", () => {
-    expect(findLastOwnAssistantIndex([user("a"), assistant("openrouter", "x")], AGY)).toBe(-1);
-  });
-
-  it("matches provider ids case-insensitively", () => {
-    expect(findLastOwnAssistantIndex([assistant("Google-Antigravity-CLI", "x")], AGY)).toBe(0);
-  });
-});
+const catchUp = (messages: unknown[], extra: { currentPrompt?: string; maxChars?: number } = {}) =>
+  buildCrossProviderCatchUp({ messages, providerId: AGY, ...extra });
 
 describe("buildCrossProviderCatchUp", () => {
-  it("stays silent on the first switch-in so it cannot duplicate the reseed", () => {
-    // No agy assistant turn yet => openclaw has no binding to reuse and
-    // reseeds the transcript itself.
-    const messages = [user("hello"), assistant("openrouter", "hi there"), user("next")];
-    expect(buildCrossProviderCatchUp({ messages, providerId: AGY })).toBeUndefined();
-  });
-
-  it("stays silent on consecutive agy turns", () => {
-    const messages = [user("a"), assistant(AGY, "answer")];
-    expect(buildCrossProviderCatchUp({ messages, providerId: AGY })).toBeUndefined();
-  });
-
-  it("injects the turns that ran on another provider while agy was away", () => {
-    const messages = [
+  it("hands agy the turns other providers ran since its own last answer", () => {
+    const block = catchUp([
       user("start"),
-      assistant(AGY, "agy replied"),
+      assistant("Google-Antigravity-CLI", "agy replied"),
       user("ask openrouter something"),
-      assistant("openrouter", "openrouter replied"),
-      user("and more"),
-      assistant("openrouter", "second openrouter reply"),
-    ];
-    const out = buildCrossProviderCatchUp({ messages, providerId: AGY });
-    expect(out).toBeDefined();
-    expect(out).toContain("<turns_you_missed>");
-    expect(out).toContain("User: ask openrouter something");
-    expect(out).toContain("Assistant: openrouter replied");
-    expect(out).toContain("Assistant: second openrouter reply");
-    // Nothing from before our own last turn leaks in.
-    expect(out).not.toContain("start");
-    expect(out).not.toContain("agy replied");
+      { role: "assistant", provider: "openrouter", content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "openrouter replied" }, { type: "toolCall", name: "bash" }] },
+      { role: "toolResult", content: "tool output" },
+      { role: "compactionSummary", summary: "earlier stuff" },
+      { role: "assistant", provider: "openrouter", content: "plain string reply" },
+    ]);
+    expect(block).toBe(
+      [
+        "These turns happened in this conversation while a different model or provider was active.",
+        "You did not see them. Treat them as prior context for the current turn.",
+        "",
+        "<turns_you_missed>",
+        "User: ask openrouter something",
+        "",
+        // Text blocks only: no thinking, no tool traffic.
+        "Assistant: openrouter replied",
+        "",
+        "Compaction summary: earlier stuff",
+        "",
+        "Assistant: plain string reply",
+        "</turns_you_missed>",
+      ].join("\n"),
+    );
   });
 
-  it("does not replay the current prompt when it is already staged in the transcript", () => {
-    const messages = [
-      assistant(AGY, "earlier"),
-      assistant("openrouter", "interim"),
-      user("what is next?"),
-    ];
-    const out = buildCrossProviderCatchUp({
-      messages,
-      providerId: AGY,
+  it.each([
+    // First switch to agy: OpenClaw reseeds the transcript itself.
+    ["agy has not answered in this chat yet", [user("hello"), assistant("openrouter", "hi there"), user("next")]],
+    ["agy answered last", [user("a"), assistant(AGY, "answer")]],
+    ["only tool traffic or empty messages followed", [assistant(AGY, "earlier"), { role: "toolResult", content: "out" }, user("   ")]],
+    ["the transcript is empty or malformed", [null, undefined, 42]],
+    ["there is no transcript", []],
+  ])("says nothing when %s", (_case, messages) => {
+    expect(catchUp(messages)).toBeUndefined();
+  });
+
+  it("does not repeat the current prompt, which may already be in the transcript", () => {
+    const block = catchUp([assistant(AGY, "earlier"), assistant("openrouter", "interim"), user("what is next?")], {
       currentPrompt: "what is next?",
     });
-    expect(out).toContain("Assistant: interim");
-    expect(out).not.toContain("User: what is next?");
+    expect(block).toContain("Assistant: interim");
+    expect(block).not.toContain("what is next?");
   });
 
-  it("returns undefined when only unrenderable messages are missing", () => {
-    const messages = [
-      assistant(AGY, "earlier"),
-      { role: "toolResult", content: "tool output" },
-    ];
-    expect(buildCrossProviderCatchUp({ messages, providerId: AGY })).toBeUndefined();
-  });
-
-  it("keeps the newest turns when the budget is exceeded and says what it dropped", () => {
-    const messages = [
-      assistant(AGY, "earlier"),
-      assistant("openrouter", `old ${"x".repeat(400)}`),
-      assistant("openrouter", `mid ${"y".repeat(400)}`),
-      assistant("openrouter", "newest reply"),
-    ];
-    const out = buildCrossProviderCatchUp({ messages, providerId: AGY, maxChars: 500 })!;
-    expect(out).toContain("newest reply");
-    expect(out).toContain("older turn(s) omitted");
-    expect(out).not.toContain("old xxx");
-  });
-
-  it("never exceeds the budget even with a single oversized turn", () => {
-    const messages = [
-      assistant(AGY, "earlier"),
-      assistant("openrouter", "z".repeat(5_000)),
-    ];
-    const out = buildCrossProviderCatchUp({ messages, providerId: AGY, maxChars: 400 })!;
-    // Header and wrapper are small and fixed; the body itself is capped.
-    const body = out.slice(out.indexOf("<turns_you_missed>"));
-    expect(body.length).toBeLessThan(400 + 100);
-  });
-
-  it("handles an empty or malformed transcript without throwing", () => {
-    expect(buildCrossProviderCatchUp({ messages: [], providerId: AGY })).toBeUndefined();
-    expect(
-      buildCrossProviderCatchUp({ messages: [null, undefined, 42], providerId: AGY }),
-    ).toBeUndefined();
-  });
-});
-
-describe("OpenClaw transcript bookkeeping rows", () => {
-  const mirror = (text: string) => ({
-    role: "assistant",
-    provider: "openclaw",
-    model: "delivery-mirror",
-    content: [{ type: "text", text }],
-  });
-
-  it("does not replay the delivery mirror of agy's own reply as a missed turn", () => {
+  it("skips OpenClaw's own bookkeeping rows, such as the mirror of agy's last reply", () => {
+    const mirror = (text: string, model = "delivery-mirror") => ({ ...assistant("openclaw", text), model });
     // Shape seen on a live gateway: agy answers, OpenClaw mirrors the
     // delivered reply, then the next user message arrives as the prompt.
-    const messages = [user("hi"), assistant(AGY, "Hello!"), mirror("Hello!"), user("next")];
-    expect(
-      buildCrossProviderCatchUp({ messages, providerId: AGY, currentPrompt: "next" }),
-    ).toBeUndefined();
-  });
+    expect(catchUp([user("hi"), assistant(AGY, "Hello!"), mirror("Hello!"), user("next")], { currentPrompt: "next" })).toBeUndefined();
 
-  it("still reports real turns from other providers around mirror rows", () => {
-    const messages = [
+    const block = catchUp([
       assistant(AGY, "Hello!"),
       mirror("Hello!"),
       user("switching models"),
       assistant("openrouter", "Answer from elsewhere"),
-      { ...mirror("Answer from elsewhere"), model: "gateway-injected" },
-    ];
-    const block = buildCrossProviderCatchUp({ messages, providerId: AGY })!;
+      mirror("Answer from elsewhere", "gateway-injected"),
+    ])!;
     expect(block).toContain("User: switching models");
-    expect(block).toContain("Assistant: Answer from elsewhere");
     expect(block.match(/Answer from elsewhere/g)).toHaveLength(1);
+    expect(block).not.toContain("Hello!");
+  });
+
+  it("drops the oldest turns to fit the budget and says so; a single oversized turn is cut", () => {
+    const block = catchUp(
+      [
+        assistant(AGY, "earlier"),
+        assistant("openrouter", `old ${"x".repeat(400)}`),
+        assistant("openrouter", `mid ${"y".repeat(400)}`),
+        assistant("openrouter", "newest reply"),
+      ],
+      { maxChars: 500 },
+    )!;
+    expect(block).toContain("[1 older turn(s) omitted to stay within the catch-up budget.]");
+    expect(block).toContain("mid yyy");
+    expect(block).toContain("newest reply");
+    expect(block).not.toContain("old xxx");
+
+    const cut = catchUp([assistant(AGY, "earlier"), assistant("openrouter", "z".repeat(5_000))], { maxChars: 400 })!;
+    expect(cut.match(/z+/)![0]).toHaveLength(400);
+  });
+
+  it("leaves more room for the command line on Windows", () => {
+    expect(defaultCatchUpMaxChars("linux")).toBe(8_000);
+    expect(defaultCatchUpMaxChars("win32")).toBe(4_000);
   });
 });

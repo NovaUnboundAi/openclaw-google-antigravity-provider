@@ -8,107 +8,67 @@
 
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type {
-  SessionCatalogContinueProviderParams,
-  SessionCatalogContinueProviderResult,
-  SessionCatalogListProviderParams,
+  SessionCatalogHost,
   SessionCatalogProvider,
-  SessionCatalogReadProviderParams,
+  SessionCatalogSession,
+  SessionCatalogTranscriptItem,
 } from "openclaw/plugin-sdk/session-catalog";
-import { resolveAntigravityDataDir } from "./backend.js";
-
-// The gateway-protocol schema types (LocalSessionCatalogHost, LocalSessionsCatalogReadResult)
-// aren't re-exported from a public plugin-sdk subpath in 2026.8.1, so we
-// declare structural equivalents locally — the SDK validates the returned
-// values against the schema, this only exists to keep this file type-safe.
-type LocalSessionCatalogHost = {
-  hostId: string;
-  label: string;
-  kind: "gateway" | "node";
-  connected: boolean;
-  canStartTerminal?: boolean;
-  sessions: Array<LocalSessionEntry>;
-  nextCursor?: string;
-  error?: { code: string; message: string };
-};
-type LocalSessionEntry = {
-  threadId: string;
-  name?: string;
-  cwd?: string;
-  status: string;
-  createdAt?: number;
-  updatedAt?: number;
-  recencyAt?: number;
-  source?: string;
-  modelProvider?: string;
-  customGroup?: string;
-  archived: boolean;
-  canContinue: boolean;
-  canArchive: boolean;
-  canOpenTerminal?: boolean;
-};
-type LocalTranscriptItem = {
-  type: "userMessage" | "agentMessage" | "reasoning" | "toolCall" | "toolResult" | "other";
-  text?: string;
-  timestamp?: string;
-  truncated?: boolean;
-};
-type LocalSessionsCatalogReadResult = {
-  hostId: string;
-  label?: string;
-  threadId: string;
-  items: LocalTranscriptItem[];
-  nextCursor?: string;
-};
+import { resolveAntigravityDataDir } from "./backend.ts";
 import {
   conversationSummaryLabel,
+  isConversationId,
+  matchesSummarySearch,
   readAntigravityConversationSummaries,
   readAntigravityConversationTranscript,
   summaryPrimaryCwd,
   type AntigravityConversationSummary,
-} from "./session-catalog-sources.js";
+} from "./session-catalog-sources.ts";
 
 // The Control UI picks the sidebar's brand mark by catalog id alone, and it
 // ships one named "antigravity". The provider id stays google-antigravity-cli.
 export const ANTIGRAVITY_SESSION_CATALOG_ID = "antigravity";
 export const ANTIGRAVITY_SESSION_HOST_ID = "google-antigravity-cli-local";
+const HOST_LABEL = "Antigravity (local)";
 const SESSION_KEY_PREFIX = "harness:google-antigravity-cli:";
 const READ_ITEM_TEXT_CAP = 4_000;
 const READ_DEFAULT_LIMIT = 200;
-const SEARCH_MAX_ROWS = 200;
+const READ_MAX_LIMIT = 1_000;
+const LIST_MAX_ROWS = 200;
 
-function normalizeSearch(raw?: string): string {
-  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+// OpenClaw's canonical catalog cursor: base64url of `{"offset":N}`.
+export function encodeOffsetCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ offset }), "utf8").toString("base64url");
 }
 
-function matchesSearch(summary: AntigravityConversationSummary, search: string): boolean {
-  if (!search) return true;
-  const haystack = [
-    summary.title,
-    summary.preview,
-    summary.conversationId,
-    ...summary.workspaceUris,
-  ]
-    .join(" ")
-    .toLowerCase();
-  return haystack.includes(search);
+export function decodeOffsetCursor(cursor: string | undefined): number {
+  if (cursor === undefined) return 0;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+      offset?: unknown;
+    };
+    if (Number.isSafeInteger(parsed?.offset) && (parsed.offset as number) >= 0) {
+      return parsed.offset as number;
+    }
+  } catch {
+    // fall through
+  }
+  throw new Error("cursor is invalid");
 }
 
-function summaryToSessionEntry(
-  summary: AntigravityConversationSummary,
-): LocalSessionEntry {
-  const label = conversationSummaryLabel(summary);
-  const cwd = summaryPrimaryCwd(summary);
-  const updated = summary.lastModifiedMs;
-  const created = summary.lastUserInputMs ?? summary.lastModifiedMs;
-  const status = summary.killed ? "archived" : "idle";
+function clampLimit(value: number | undefined, fallback: number, max: number): number {
+  return Math.max(1, Math.min(Number.isFinite(value) ? (value as number) : fallback, max));
+}
+
+function summaryToSession(summary: AntigravityConversationSummary): SessionCatalogSession {
+  const recency = summary.lastUserInputMs ?? summary.lastModifiedMs;
   return {
     threadId: summary.conversationId,
-    name: label,
-    cwd,
-    status,
-    createdAt: created,
-    updatedAt: updated,
-    recencyAt: summary.lastUserInputMs ?? summary.lastModifiedMs,
+    name: conversationSummaryLabel(summary),
+    cwd: summaryPrimaryCwd(summary),
+    status: summary.killed ? "archived" : "idle",
+    createdAt: recency,
+    updatedAt: summary.lastModifiedMs,
+    recencyAt: recency,
     source: "agy",
     modelProvider: ANTIGRAVITY_SESSION_CATALOG_ID,
     archived: summary.killed,
@@ -119,206 +79,156 @@ function summaryToSessionEntry(
   };
 }
 
-function buildLocalHost(
-  sessions: LocalSessionEntry[],
-  nextCursor?: string,
-): LocalSessionCatalogHost {
-  return {
-    hostId: ANTIGRAVITY_SESSION_HOST_ID,
-    label: "Antigravity (local)",
-    kind: "gateway",
-    connected: true,
-    canStartTerminal: false,
-    sessions,
-    ...(nextCursor ? { nextCursor } : {}),
-  };
-}
-
-function truncateForItem(text: string): { text: string; truncated: boolean } {
-  if (text.length <= READ_ITEM_TEXT_CAP) return { text, truncated: false };
+function truncateForItem(text: string): { text: string; truncated?: true } {
+  if (text.length <= READ_ITEM_TEXT_CAP) return { text };
   return { text: `${text.slice(0, READ_ITEM_TEXT_CAP)}\n… (truncated)`, truncated: true };
-}
-
-function iso(ms?: number): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return undefined;
-  try {
-    return new Date(ms).toISOString();
-  } catch {
-    return undefined;
-  }
 }
 
 export function sessionKeyForConversation(conversationId: string): string {
   return `${SESSION_KEY_PREFIX}${conversationId}`;
 }
 
-export function conversationIdFromSessionKey(sessionKey: string): string | undefined {
-  if (!sessionKey.startsWith(SESSION_KEY_PREFIX)) return undefined;
-  return sessionKey.slice(SESSION_KEY_PREFIX.length) || undefined;
-}
-
 export function buildAntigravitySessionCatalog(params?: {
   env?: NodeJS.ProcessEnv;
   dataDir?: string;
 }): SessionCatalogProvider {
-  const dataDir =
-    params?.dataDir ?? resolveAntigravityDataDir(params?.env ?? process.env);
-
-  const list = async (
-    listParams: SessionCatalogListProviderParams,
-  ): Promise<LocalSessionCatalogHost[]> => {
-    const search = normalizeSearch(listParams.search);
-    const limit = Math.max(1, Math.min(listParams.limitPerHost ?? SEARCH_MAX_ROWS, SEARCH_MAX_ROWS));
-    let summaries: AntigravityConversationSummary[];
-    try {
-      summaries = readAntigravityConversationSummaries(dataDir);
-    } catch (error) {
-      return [
-        {
-          hostId: ANTIGRAVITY_SESSION_HOST_ID,
-          label: "Antigravity (local)",
-          kind: "gateway",
-          connected: false,
-          sessions: [],
-          error: {
-            code: "read_failed",
-            message: `Cannot read Antigravity conversation summaries: ${(error as Error).message}`,
-          },
-        },
-      ];
+  const dataDir = params?.dataDir ?? resolveAntigravityDataDir(params?.env ?? process.env);
+  const host = (fields: Partial<SessionCatalogHost>): SessionCatalogHost => ({
+    hostId: ANTIGRAVITY_SESSION_HOST_ID,
+    label: HOST_LABEL,
+    kind: "gateway",
+    connected: true,
+    canStartTerminal: false,
+    sessions: [],
+    ...fields,
+  });
+  const requireConversationId = (threadId: string | undefined, action: string): string => {
+    const id = threadId?.trim();
+    // Used in a filesystem path / CLI argument: accept nothing but a plain id.
+    if (!isConversationId(id)) {
+      throw new Error(`google-antigravity-cli: ${action} requires a conversation id`);
     }
-    const filtered = summaries.filter((summary) => matchesSearch(summary, search));
-    const sessions = filtered.slice(0, limit).map((summary) => summaryToSessionEntry(summary));
-    const host = buildLocalHost(sessions);
-    listParams.onHost?.(host);
-    return [host];
+    return id;
   };
 
-  const read = async (
-    readParams: SessionCatalogReadProviderParams,
-  ): Promise<LocalSessionsCatalogReadResult> => {
-    const rawConversationId = readParams.threadId?.trim();
-    // Used in a filesystem path / CLI argument: ignore anything that is not a plain id.
-    const conversationId = rawConversationId && /^[A-Za-z0-9_-]+$/.test(rawConversationId) ? rawConversationId : undefined;
-    if (!conversationId) {
-      return {
-        hostId: ANTIGRAVITY_SESSION_HOST_ID,
-        threadId: "",
-        items: [],
-      };
-    }
-    const limit = Math.max(1, Math.min(readParams.limit ?? READ_DEFAULT_LIMIT, 1000));
-    try {
-      const transcript = await readAntigravityConversationTranscript({
-        dataDir,
-        conversationId,
-        limit,
-      });
-      const items = transcript.map((item) => {
-        const trimmed = truncateForItem(item.text);
-        const base = {
-          type: item.kind,
-          text: trimmed.text,
-          ...(trimmed.truncated ? { truncated: true } : {}),
-        } as LocalTranscriptItem;
-        const ts = iso(item.timestampMs);
-        return ts ? { ...base, timestamp: ts } : base;
-      });
-      return {
-        hostId: ANTIGRAVITY_SESSION_HOST_ID,
-        label: "Antigravity (local)",
-        threadId: conversationId,
-        items,
-      };
-    } catch (error) {
-      return {
-        hostId: ANTIGRAVITY_SESSION_HOST_ID,
-        threadId: conversationId,
-        items: [
-          {
-            type: "other",
-            text: `Failed to read agy transcript: ${(error as Error).message}`,
-          },
-        ],
-      };
-    }
-  };
-
-  const continueSession = async (
-    continueParams: SessionCatalogContinueProviderParams,
-  ): Promise<SessionCatalogContinueProviderResult> => {
-    const rawConversationId = continueParams.threadId?.trim();
-    // Used in a filesystem path / CLI argument: ignore anything that is not a plain id.
-    const conversationId = rawConversationId && /^[A-Za-z0-9_-]+$/.test(rawConversationId) ? rawConversationId : undefined;
-    if (!conversationId) {
-      throw new Error("google-antigravity-cli: continue requires a conversation id");
-    }
-    const sessionKey = sessionKeyForConversation(conversationId);
-    return {
-      sessionKey,
-      conversationBinding: {
-        summary: `Resume Antigravity conversation ${conversationId.slice(0, 8)}…`,
-        detachHint:
-          "Detaching will leave the agy conversation on disk; use `agy --conversation " +
-          conversationId +
-          "` to resume from the CLI.",
-        data: {
-          antigravity: {
-            conversationId,
-            dataDir,
-          },
-        },
-      },
-    };
-  };
-
-  // Cross-runtime import: openclaw seeds a fresh Gateway session with
-  // this catalog's transcript (fetched via the `read` above) so the user
-  // can continue in any model/provider available in openclaw — including
-  // ones agy itself cannot route to. Our contribution is the display hint;
-  // openclaw drives the transcript-import handshake automatically.
-  const copyToGatewaySession = async (
-    copyParams: SessionCatalogContinueProviderParams,
-  ): Promise<{ displayName?: string; preferredModel?: string }> => {
-    const conversationId = copyParams.threadId?.trim();
-    if (!conversationId) {
-      throw new Error("google-antigravity-cli: copy requires a conversation id");
-    }
-    let displayName: string | undefined;
-    try {
-      const summaries = readAntigravityConversationSummaries(dataDir);
-      const summary = summaries.find((row) => row.conversationId === conversationId);
-      if (summary) displayName = conversationSummaryLabel(summary);
-    } catch {
-      // Missing/unreadable summaries are non-fatal; the caller uses a
-      // generic default when displayName is absent.
-    }
-    return displayName ? { displayName } : {};
-  };
-
-  return {
+  const provider: SessionCatalogProvider = {
     id: ANTIGRAVITY_SESSION_CATALOG_ID,
     label: "Antigravity CLI",
-    list,
-    read,
-    continueSession,
-    copyToGatewaySession,
-  } as SessionCatalogProvider;
+
+    list: async (listParams) => {
+      if (listParams.hostIds && !listParams.hostIds.includes(ANTIGRAVITY_SESSION_HOST_ID)) {
+        return [];
+      }
+      let result: SessionCatalogHost;
+      try {
+        const offset = decodeOffsetCursor(listParams.cursors?.[ANTIGRAVITY_SESSION_HOST_ID]);
+        const limit = clampLimit(listParams.limitPerHost, LIST_MAX_ROWS, LIST_MAX_ROWS);
+        const matching = readAntigravityConversationSummaries(dataDir).filter((summary) =>
+          matchesSummarySearch(summary, listParams.search),
+        );
+        result = host({
+          sessions: matching.slice(offset, offset + limit).map(summaryToSession),
+          ...(offset + limit < matching.length
+            ? { nextCursor: encodeOffsetCursor(offset + limit) }
+            : {}),
+        });
+      } catch (error) {
+        return [
+          host({
+            connected: false,
+            error: {
+              code: "read_failed",
+              message: `Cannot read Antigravity conversation summaries: ${(error as Error).message}`,
+            },
+          }),
+        ];
+      }
+      listParams.onHost?.(result);
+      return [result];
+    },
+
+    // Items are newest-first; nextCursor continues to older items.
+    read: async (readParams) => {
+      const conversationId = readParams.threadId?.trim();
+      if (!isConversationId(conversationId)) {
+        return { hostId: ANTIGRAVITY_SESSION_HOST_ID, threadId: "", items: [] };
+      }
+      const offset = decodeOffsetCursor(readParams.cursor);
+      const limit = clampLimit(readParams.limit, READ_DEFAULT_LIMIT, READ_MAX_LIMIT);
+      try {
+        const page = await readAntigravityConversationTranscript({
+          dataDir,
+          conversationId,
+          limit,
+          offset,
+        });
+        const items = page.items.map((item): SessionCatalogTranscriptItem => ({
+          type: item.kind,
+          ...truncateForItem(item.text),
+          ...(item.timestampMs !== undefined
+            ? { timestamp: new Date(item.timestampMs).toISOString() }
+            : {}),
+        }));
+        return {
+          hostId: ANTIGRAVITY_SESSION_HOST_ID,
+          label: HOST_LABEL,
+          threadId: conversationId,
+          items,
+          ...(page.nextOffset !== undefined
+            ? { nextCursor: encodeOffsetCursor(page.nextOffset) }
+            : {}),
+        };
+      } catch (error) {
+        return {
+          hostId: ANTIGRAVITY_SESSION_HOST_ID,
+          threadId: conversationId,
+          items: [
+            { type: "other", text: `Failed to read agy transcript: ${(error as Error).message}` },
+          ],
+        };
+      }
+    },
+
+    continueSession: async (continueParams) => {
+      const conversationId = requireConversationId(continueParams.threadId, "continue");
+      return {
+        sessionKey: sessionKeyForConversation(conversationId),
+        conversationBinding: {
+          summary: `Resume Antigravity conversation ${conversationId.slice(0, 8)}…`,
+          detachHint:
+            `Detaching will leave the agy conversation on disk; use \`agy --conversation ${conversationId}\` ` +
+            "to resume from the CLI.",
+          data: { antigravity: { conversationId, dataDir } },
+        },
+      };
+    },
+
+    // Cross-runtime import: openclaw seeds a fresh Gateway session with this
+    // catalog's transcript (fetched through `read` above), so the user can
+    // continue in any model. Our contribution is the display name.
+    copyToGatewaySession: async (copyParams) => {
+      const conversationId = requireConversationId(copyParams.threadId, "copy");
+      try {
+        const summary = readAntigravityConversationSummaries(dataDir).find(
+          (row) => row.conversationId === conversationId,
+        );
+        return summary ? { displayName: conversationSummaryLabel(summary) } : {};
+      } catch {
+        // Unreadable summaries are not fatal; the caller has a generic default.
+        return {};
+      }
+    },
+  };
+  return provider;
 }
 
 export function registerAntigravitySessionCatalog(
   api: OpenClawPluginApi,
   options?: { env?: NodeJS.ProcessEnv; dataDir?: string },
 ): void {
-  // Mirror codex's `sessionCatalog.enabled` toggle so users can turn the
-  // native discovery off without losing the provider / CLI backend /
-  // slash command. Defaults to enabled; users who set it to `false`
-  // explicitly opt out.
-  const pluginConfig =
-    (api as { pluginConfig?: Record<string, unknown> }).pluginConfig ?? undefined;
-  const sessionCatalog = pluginConfig?.sessionCatalog as
-    | { enabled?: boolean }
-    | undefined;
+  // `sessionCatalog.enabled: false` hides the native session list without
+  // disabling the provider, CLI backend or slash command.
+  const sessionCatalog = api.pluginConfig?.sessionCatalog as { enabled?: boolean } | undefined;
   if (sessionCatalog?.enabled === false) return;
   api.registerSessionCatalog({
     // The catalog reads the user's Antigravity store even when OpenClaw is
@@ -328,25 +238,4 @@ export function registerAntigravitySessionCatalog(
     supportsProcessHomeIsolation: true,
     ...buildAntigravitySessionCatalog(options),
   });
-}
-
-// Aliases used by the CLI backend to check whether a session key came
-// from this catalog (so backend.prepareExecution can pull the
-// conversationId out and pass `--conversation` to agy).
-export function isAntigravitySessionKey(sessionKey: string): boolean {
-  return sessionKey.startsWith(SESSION_KEY_PREFIX);
-}
-
-// Small helper exposed for src/backend.ts and future tooling.
-export function extractConversationBindingData(
-  data: unknown,
-): { conversationId?: string; dataDir?: string } | undefined {
-  if (!data || typeof data !== "object") return undefined;
-  const container = (data as Record<string, unknown>).antigravity;
-  if (!container || typeof container !== "object") return undefined;
-  const record = container as Record<string, unknown>;
-  const conversationId =
-    typeof record.conversationId === "string" ? record.conversationId : undefined;
-  const dataDir = typeof record.dataDir === "string" ? record.dataDir : undefined;
-  return { conversationId, dataDir };
 }

@@ -1,38 +1,18 @@
-// /antigravity slash command with a small subcommand tree.
-//
-// Registered via `api.registerCommand(...)`. Codex exposes a rich
-// `openclaw codex …` surface; we keep this minimal — the value is
-// letting the user run `/antigravity reset <id>` from any chat surface
-// without dropping into a terminal for `openclaw sessions compact`
-// gymnastics.
+// /antigravity slash command: check quota and models, and inspect or reset
+// agy's on-disk conversation state from any chat surface.
 
-import { execFile } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
+import fs from "node:fs/promises";
 import type { OpenClawPluginCommandDefinition } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveAntigravityDataDir } from "./backend.js";
+import { runAgy, type AgyRunner } from "./agy-exec.ts";
+import { formatAgyUsageText, getAgyUsage } from "./agy-usage.ts";
 import {
+  conversationDbPath,
   conversationSummaryLabel,
+  isConversationId,
   readAntigravityConversationSummaries,
+  resetConversation,
   summaryPrimaryCwd,
-} from "./session-catalog-sources.js";
-
-// Runs a short read-only agy subcommand and returns its text output.
-export type AgyTextRunner = (args: readonly string[]) => Promise<string>;
-
-const runAgyText: AgyTextRunner = (args) =>
-  new Promise((resolve, reject) => {
-    execFile(
-      "agy",
-      [...args],
-      { timeout: 45_000, maxBuffer: 1024 * 1024, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        const text = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
-        if (error && !text) reject(error);
-        else resolve(text);
-      },
-    );
-  });
+} from "./session-catalog-sources.ts";
 
 const HELP_LINES = [
   "/antigravity usage            — show the signed-in account's remaining agy quota",
@@ -43,128 +23,107 @@ const HELP_LINES = [
   "/antigravity help             — this text",
 ];
 
-export function buildAntigravityCommand(
-  env: NodeJS.ProcessEnv = process.env,
-  runText: AgyTextRunner = runAgyText,
-): OpenClawPluginCommandDefinition {
+const AGY_TEXT_TIMEOUT_MS = 45_000;
+
+export function buildAntigravityCommand(options: {
+  readonly dataDir: string;
+  readonly run?: AgyRunner;
+}): OpenClawPluginCommandDefinition {
+  const { dataDir } = options;
+  const run = options.run ?? runAgy;
+
+  const usage = async () => formatAgyUsageText(await getAgyUsage({ runner: run }));
+
+  const models = async () => {
+    const result = await run({
+      args: ["models"],
+      timeoutMs: AGY_TEXT_TIMEOUT_MS,
+      maxOutputBytes: 1024 * 1024,
+    });
+    const text = `${result.stdout}\n${result.stderr}`
+      .split(/\r?\n/)
+      .filter((line) => !/^Fetching available models/i.test(line))
+      .join("\n")
+      .trim();
+    if (result.exitCode !== 0 && !text) throw new Error(`agy exited ${result.exitCode}`);
+    return text || "agy models returned nothing.";
+  };
+
+  const list = (limitArg: string | undefined) => {
+    const n = Number.parseInt(limitArg ?? "10", 10);
+    const limit = Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 10;
+    const all = readAntigravityConversationSummaries(dataDir);
+    if (all.length === 0) return "No agy conversations recorded.";
+    const rows = all.slice(0, limit);
+    const lines = rows.map((row) => {
+      const when = row.lastModifiedMs ? new Date(row.lastModifiedMs).toISOString() : "unknown";
+      const cwd = summaryPrimaryCwd(row);
+      return `• ${row.conversationId} — ${conversationSummaryLabel(row)} (${row.stepCount} steps, ${when})${cwd ? ` [${cwd}]` : ""}`;
+    });
+    return `agy conversations (${rows.length} of ${all.length}):\n${lines.join("\n")}`;
+  };
+
+  const status = async (conversationId: string) => {
+    const dbPath = conversationDbPath(dataDir, conversationId);
+    let size: number;
+    try {
+      size = (await fs.stat(dbPath)).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return `no agy state at ${dbPath}`;
+      throw error;
+    }
+    const summary = readAntigravityConversationSummaries(dataDir).find(
+      (row) => row.conversationId === conversationId,
+    );
+    return [
+      `agy conversation ${conversationId}`,
+      `  label: ${summary ? conversationSummaryLabel(summary) : "(no summary row)"}`,
+      `  db:    ${dbPath}`,
+      `  size:  ${(size / 1_000_000).toFixed(2)} MB`,
+      `  steps: ${summary?.stepCount ?? 0}`,
+    ].join("\n");
+  };
+
+  const reset = async (conversationId: string) => {
+    const outcome = await resetConversation(dataDir, conversationId);
+    if (!outcome.reset) {
+      return `no agy state at ${conversationDbPath(dataDir, conversationId)} — already fresh`;
+    }
+    return [
+      `Reset agy state for ${conversationId}.`,
+      `Backup: ${outcome.backupPath}`,
+      `The next turn will start a fresh agy conversation. The OpenClaw transcript is unchanged.`,
+    ].join("\n");
+  };
+
   return {
     name: "antigravity",
-    description: "Inspect and reset local agy conversation state",
+    description: "Check agy quota and models, inspect and reset local agy conversation state",
     acceptsArgs: true,
     requireAuth: true,
-    // Codex ships `agentPromptGuidance` to steer the model toward its
-    // slash surface when the model would otherwise walk the owner
-    // through a terminal recipe. Same pattern: the model should prefer
-    // `/antigravity reset` over dictating `openclaw sessions compact`
-    // when only agy's side of the context needs a reset.
     agentPromptGuidance: [
       {
-        text: "When only the agy CLI backing state needs a reset (Gemini reports a huge cacheRead, or the sidebar shows an inflated context specifically for a google-antigravity-cli chat), prefer `/antigravity reset <conversationId>` over telling the owner to run `openclaw sessions compact --max-lines N`. The slash command backs up the on-disk agy SQLite; agy then starts fresh while the openclaw transcript stays intact. Use `/antigravity usage` when an agy turn fails with a quota error.",
-        surfaces: ["openclaw_main"],
-      },
-      {
-        text: "Use `/antigravity list` and `/antigravity status <id>` to inspect what's on disk before recommending a reset. Reserve `openclaw sessions compact` for cases where the openclaw side of the transcript is itself too large.",
+        text: "When a google-antigravity-cli chat is stuck on agy's side (agy keeps failing when it resumes, or `/antigravity status` shows a very large conversation), prefer `/antigravity reset <conversationId>` over telling the owner to run `openclaw sessions compact`. It backs up agy's SQLite for that conversation; the next turn starts a fresh agy conversation seeded from the OpenClaw transcript, which stays intact. Use `/antigravity list` to find the id, and `/antigravity usage` when an agy turn fails with a quota error.",
         surfaces: ["openclaw_main"],
       },
     ],
     handler: async (ctx) => {
-      const args = (ctx.args ?? "").trim();
-      const [sub, ...rest] = args.split(/\s+/).filter(Boolean);
-      const restStr = rest.join(" ").trim();
-      const dataDir = resolveAntigravityDataDir(env);
+      const [sub, arg, ...extra] = (ctx.args ?? "").trim().split(/\s+/).filter(Boolean);
+      if (!sub || sub === "help") return { text: HELP_LINES.join("\n") };
 
-      if (!sub || sub === "help") {
-        return { text: HELP_LINES.join("\n") };
-      }
-
-      if (sub === "usage" || sub === "models") {
-        try {
-          const text = await runText([sub]);
-          const cleaned = text
-            .split(/\r?\n/)
-            .filter((line) => !/^Fetching available models/i.test(line))
-            .join("\n")
-            .trim();
-          return { text: cleaned || `agy ${sub} returned nothing.` };
-        } catch (error) {
-          return { text: `agy ${sub} failed: ${(error as Error).message}`, isError: true };
+      try {
+        if (sub === "usage") return { text: await usage() };
+        if (sub === "models") return { text: await models() };
+        if (sub === "list") return { text: list(arg) };
+        if (sub === "status" || sub === "reset") {
+          if (!arg) return { text: `usage: /antigravity ${sub} <conversationId>` };
+          if (extra.length > 0 || !isConversationId(arg)) return { text: "invalid conversationId" };
+          return { text: await (sub === "status" ? status(arg) : reset(arg)) };
         }
+      } catch (error) {
+        return { text: `/antigravity ${sub} failed: ${(error as Error).message}`, isError: true };
       }
-
-      if (sub === "list") {
-        const n = Number.parseInt(rest[0] ?? "10", 10);
-        const limit = Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 10;
-        const all = readAntigravityConversationSummaries(dataDir);
-        const rows = all
-          .sort((a, b) => (b.lastModifiedMs ?? 0) - (a.lastModifiedMs ?? 0))
-          .slice(0, limit);
-        if (rows.length === 0) return { text: "No agy conversations recorded." };
-        const lines = rows.map((r) => {
-          const when = r.lastModifiedMs ? new Date(r.lastModifiedMs).toISOString() : "unknown";
-          const cwd = summaryPrimaryCwd(r) ?? "";
-          const cwdHint = cwd ? ` [${cwd}]` : "";
-          return `• ${r.conversationId} — ${conversationSummaryLabel(r)} (${r.stepCount} steps, ${when})${cwdHint}`;
-        });
-        return {
-          text: `agy conversations (${rows.length} of ${all.length}):\n${lines.join("\n")}`,
-        };
-      }
-
-      if (sub === "status") {
-        if (!restStr) return { text: "usage: /antigravity status <conversationId>" };
-        const conversationId = restStr;
-        if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) return { text: "invalid conversationId" };
-        const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
-        let stat: fs.Stats;
-        try {
-          stat = fs.statSync(dbPath);
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "ENOENT") return { text: `no agy state at ${dbPath}` };
-          return {
-            text: `cannot inspect ${dbPath}: ${(error as Error).message}`,
-            isError: true,
-          };
-        }
-        const summary = readAntigravityConversationSummaries(dataDir).find(
-          (r) => r.conversationId === conversationId,
-        );
-        const label = summary ? conversationSummaryLabel(summary) : "(no summary row)";
-        const steps = summary?.stepCount ?? 0;
-        return {
-          text: [
-            `agy conversation ${conversationId}`,
-            `  label: ${label}`,
-            `  db:    ${dbPath}`,
-            `  size:  ${(stat.size / 1_000_000).toFixed(2)} MB`,
-            `  steps: ${steps}`,
-          ].join("\n"),
-        };
-      }
-
-      if (sub === "reset") {
-        if (!restStr) return { text: "usage: /antigravity reset <conversationId>" };
-        const conversationId = restStr;
-        if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) return { text: "invalid conversationId" };
-        const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
-        if (!fs.existsSync(dbPath)) {
-          return { text: `no agy state at ${dbPath} — already fresh` };
-        }
-        const backupPath = `${dbPath}.reset-${Date.now()}.bak`;
-        fs.renameSync(dbPath, backupPath);
-        return {
-          text: [
-            `Reset agy state for ${conversationId}.`,
-            `Backup: ${backupPath}`,
-            `The next turn will start a fresh agy conversation. The OpenClaw transcript is unchanged.`,
-          ].join("\n"),
-        };
-      }
-
-      return {
-        text: `unknown subcommand: ${sub}\n${HELP_LINES.join("\n")}`,
-        isError: true,
-      };
+      return { text: `unknown subcommand: ${sub}\n${HELP_LINES.join("\n")}`, isError: true };
     },
   };
 }

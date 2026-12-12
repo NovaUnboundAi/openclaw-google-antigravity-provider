@@ -1,220 +1,128 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  buildGoogleAntigravityProvider,
-  buildModelCatalogRows,
-  default as plugin,
-  GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-  listGoogleAntigravityCatalog,
-  MODEL_DEFINITIONS,
-  registerAntigravityCatchUpHook,
-} from "./index.js";
-import { GOOGLE_ANTIGRAVITY_PROVIDER_ID } from "./backend.js";
-import {
-  clearAntigravityModelsCache,
-  STATIC_MODEL_FALLBACK,
-} from "./models.js";
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import plugin from "./plugin.ts";
+import { GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF, GOOGLE_ANTIGRAVITY_PROVIDER_ID as ID } from "./backend.ts";
+import { registerAntigravityCatchUpHook } from "./index.ts";
+import { ANTIGRAVITY_TOOL_NAMES } from "./tools.ts";
 
-describe("buildGoogleAntigravityProvider", () => {
-  it("registers provider metadata and synthetic auth marker", () => {
-    const provider = buildGoogleAntigravityProvider(GOOGLE_ANTIGRAVITY_PROVIDER_ID, {
-      probe: () => ({ ok: true, helpText: "--print --model --print-timeout" }),
-    });
+const manifest = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
-    expect(provider.id).toBe(GOOGLE_ANTIGRAVITY_PROVIDER_ID);
-    expect(provider.resolveSyntheticAuth?.({} as any)).toEqual({
-      apiKey: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-      source: "local agy runtime",
-      mode: "api-key",
-    });
-  });
+function fakeApi(overrides: Record<string, unknown> = {}) {
+  const api = {
+    pluginConfig: {},
+    registerReload: vi.fn(),
+    registerAutoEnableProbe: vi.fn(),
+    registerProvider: vi.fn(),
+    registerCliBackend: vi.fn(),
+    registerModelCatalogProvider: vi.fn(),
+    registerSessionCatalog: vi.fn(),
+    registerTool: vi.fn(),
+    registerCommand: vi.fn(),
+    registerMediaUnderstandingProvider: vi.fn(),
+    on: vi.fn(),
+    ...overrides,
+  };
+  return api;
+}
 
-  it("returns null synthetic auth when agy probe fails", () => {
-    const provider = buildGoogleAntigravityProvider(GOOGLE_ANTIGRAVITY_PROVIDER_ID, {
-      probe: () => ({ ok: false, reason: "agy not found" }),
-    });
-    expect(provider.resolveSyntheticAuth?.({} as any)).toBeNull();
-  });
+describe("plugin registration", () => {
+  it("registers every surface the manifest declares", () => {
+    const api = fakeApi();
+    plugin.register!(api as never);
 
-  it("persists the local marker and extends an existing model allowlist", async () => {
-    const provider = buildGoogleAntigravityProvider(GOOGLE_ANTIGRAVITY_PROVIDER_ID, {
-      probe: () => ({ ok: true, helpText: "--print --model --print-timeout" }),
+    expect(plugin.id).toBe(manifest.id);
+    expect(api.registerProvider.mock.calls[0]![0].id).toBe(manifest.providers[0]);
+    expect(api.registerCliBackend.mock.calls[0]![0].id).toBe(manifest.cliBackends[0]);
+    expect(api.registerModelCatalogProvider.mock.calls[0]![0]).toMatchObject({ provider: ID, kinds: ["text"] });
+    expect(api.registerSessionCatalog.mock.calls[0]![0]).toMatchObject({
+      id: "antigravity",
+      // The catalog reads agy's store even under an isolated process HOME.
+      supportsProcessHomeIsolation: true,
     });
-    const result = await provider.auth?.[0]?.run({
-      config: {
-        agents: { defaults: { modelPolicy: { allow: ["openai/*"] } } },
-      },
-      prompter: {
-        note: async () => undefined,
-        confirm: async () => true,
-      },
-    } as any);
-
-    expect(result?.profiles).toEqual([
-      {
-        profileId: `${GOOGLE_ANTIGRAVITY_PROVIDER_ID}:local`,
-        credential: {
-          type: "api_key",
-          provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-          key: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-        },
-      },
-    ]);
-    expect(result?.configPatch?.models?.providers?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID]).toMatchObject({
-      name: "Google Antigravity CLI",
-      icon: { source: "builtin", name: "antigravity" },
-    });
-    expect(result?.configPatch?.agents?.defaults?.modelPolicy?.allow).toEqual(
-      expect.arrayContaining([
-        "openai/*",
-        `${GOOGLE_ANTIGRAVITY_PROVIDER_ID}/gemini-4-hydrogen`,
-      ]),
+    expect(api.registerTool.mock.calls[0]![1]).toEqual({ names: manifest.contracts.tools });
+    expect(manifest.contracts.tools).toEqual(ANTIGRAVITY_TOOL_NAMES);
+    expect(api.registerCommand.mock.calls[0]![0].name).toBe(manifest.cliCommands[0].name);
+    expect(api.registerMediaUnderstandingProvider.mock.calls[0]![0].id).toBe(
+      manifest.contracts.mediaUnderstandingProviders[0],
     );
-  });
-
-  it("resolves dynamic models with derived metadata for any id", () => {
-    const provider = buildGoogleAntigravityProvider();
-
-    const gemini = provider.resolveDynamicModel?.({ modelId: "gemini-3.7-flash" } as any);
-    expect(gemini).toEqual(
-      expect.objectContaining({
-        id: "gemini-3.7-flash",
-        provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-        contextWindow: 1_000_000,
-        reasoning: true,
-      }),
-    );
-
-    // Unknown-to-us Gemini id still resolves (heuristic).
-    const future = provider.resolveDynamicModel?.({ modelId: "gemini-9.0-flash-high" } as any);
-    expect(future).toEqual(
-      expect.objectContaining({ contextWindow: 1_000_000, reasoning: true }),
-    );
-
-    // Claude and GPT get correct context windows (previously hardcoded to 1M).
-    const claude = provider.resolveDynamicModel?.({ modelId: "claude-sonnet-4-6" } as any);
-    expect(claude).toEqual(expect.objectContaining({ contextWindow: 200_000 }));
-    const gpt = provider.resolveDynamicModel?.({ modelId: "gpt-oss-120b-medium" } as any);
-    expect(gpt).toEqual(expect.objectContaining({ contextWindow: 128_000 }));
-  });
-
-  it("accepts real agy ids and rejects wildcard/globby routing keys", () => {
-    const provider = buildGoogleAntigravityProvider();
-    expect(provider.isModernModelRef?.({ modelId: "gemini-3.8-flash-high" } as any)).toBe(true);
-    expect(provider.isModernModelRef?.({ modelId: "" } as any)).toBe(false);
-    // Openclaw's `agents.defaults.models` routing wildcards get enumerated
-    // as candidate model refs; the picker asks the provider about each key.
-    // Accepting `*` (or `provider/*`) would materialise a synthetic model
-    // row named `*` in the /models picker.
-    expect(provider.isModernModelRef?.({ modelId: "*" } as any)).toBe(false);
-    expect(provider.isModernModelRef?.({ modelId: "google-antigravity-cli/*" } as any)).toBe(false);
-    expect(provider.isModernModelRef?.({ modelId: "gemini/*" } as any)).toBe(false);
-    expect(provider.isModernModelRef?.({ modelId: "--conversation" } as any)).toBe(false);
-    expect(provider.isModernModelRef?.({ modelId: "gemini model" } as any)).toBe(false);
-    expect(provider.isModernModelRef?.({ modelId: "Gemini-3.7-Flash" } as any)).toBe(false);
-  });
-
-  it("returns undefined from resolveDynamicModel for non-routable ids", () => {
-    const provider = buildGoogleAntigravityProvider();
-    expect(provider.resolveDynamicModel?.({ modelId: "*" } as any)).toBeUndefined();
-    expect(provider.resolveDynamicModel?.({ modelId: "" } as any)).toBeUndefined();
-    expect(
-      provider.resolveDynamicModel?.({ modelId: "google-antigravity-cli/*" } as any),
-    ).toBeUndefined();
-  });
-});
-
-describe("buildModelCatalogRows", () => {
-  it("maps static definitions to unified catalog entries", () => {
-    const rows = buildModelCatalogRows(GOOGLE_ANTIGRAVITY_PROVIDER_ID);
-    expect(rows.length).toBe(MODEL_DEFINITIONS.length);
-    expect(rows.every((row) => row.kind === "text")).toBe(true);
-    expect(rows.every((row) => row.provider === GOOGLE_ANTIGRAVITY_PROVIDER_ID)).toBe(true);
-    expect(rows.every((row) => row.source === "static")).toBe(true);
-    const hydrogen = rows.find((row) => row.model === "gemini-4-hydrogen");
-    expect(hydrogen?.capabilities).toEqual(
-      expect.objectContaining({ reasoning: true, contextWindow: 1_000_000 }),
-    );
-  });
-});
-
-describe("listGoogleAntigravityCatalog", () => {
-  afterEach(() => {
-    clearAntigravityModelsCache();
-    vi.unstubAllEnvs();
-  });
-
-  it("returns null when running under vitest to keep tests offline", async () => {
-    // VITEST is set by the runner. Test the belt-and-braces NODE_ENV path too.
-    vi.stubEnv("NODE_ENV", "test");
-    const result = await listGoogleAntigravityCatalog({
-      env: { ...process.env, NODE_ENV: "test" },
-    } as any);
-    expect(result).toBeNull();
-  });
-
-  it("returns null when live fetch cannot be reached and no cache exists", async () => {
-    const result = await listGoogleAntigravityCatalog({
-      env: { PATH: "/nonexistent" },
-      timeoutMs: 500,
-    } as any);
-    expect(result).toBeNull();
-  });
-});
-
-describe("STATIC_MODEL_FALLBACK", () => {
-  it("only lists real agy model ids", () => {
-    // The static fallback must not include IDs that agy has since dropped
-    // (this used to include gemini-3.5-flash-*).
-    for (const model of STATIC_MODEL_FALLBACK) {
-      expect(model.id).not.toMatch(/gemini-3\.5-flash/);
-    }
-  });
-});
-
-describe("plugin lifecycle registration", () => {
-  it("registers hot reload and configured-provider auto-enable hooks", () => {
-    const registerReload = vi.fn();
-    const registerAutoEnableProbe = vi.fn();
-    expect(plugin.register).toBeDefined();
-    if (!plugin.register) throw new Error("expected plugin register function");
-    plugin.register({
-      registerReload,
-      registerAutoEnableProbe,
-      registerProvider: vi.fn(),
-      registerCliBackend: vi.fn(),
-      registerModelCatalogProvider: vi.fn(),
-      on: vi.fn(),
-    } as any);
-
-    expect(registerReload).toHaveBeenCalledWith({
-      restartPrefixes: ["plugins.entries.google-antigravity-cli.config"],
+    expect(api.on).toHaveBeenCalledWith("before_prompt_build", expect.any(Function), {
+      registrationId: `${ID}:catch-up`,
     });
-    const probe = registerAutoEnableProbe.mock.calls[0]?.[0];
-    expect(typeof probe).toBe("function");
+    expect(api.registerReload).toHaveBeenCalledWith({ restartPrefixes: [`plugins.entries.${ID}.config`] });
+
+    // Usage discovery reads the manifest contract before loading the hooks.
+    const provider = api.registerProvider.mock.calls[0]![0];
+    expect(manifest.contracts.usageProviders).toEqual([ID]);
+    expect(typeof provider.resolveUsageAuth).toBe("function");
+    expect(typeof provider.fetchUsageSnapshot).toBe("function");
+  });
+
+  it("keeps manifest and package metadata in step with the code", () => {
+    expect(`${ID}/${manifest.modelCatalog.providers[ID].defaultModel}`).toBe(GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF);
+    expect(packageJson.openclaw.extensions).toEqual(["./dist/index.js"]);
+    expect(manifest.providerCatalogEntry).toBe("./dist/provider-discovery.js");
+  });
+
+  it("auto-enables only for a provider config that lists models", () => {
+    const api = fakeApi();
+    plugin.register!(api as never);
+    const probe = api.registerAutoEnableProbe.mock.calls[0]![0];
     expect(probe({ config: {} })).toBeNull();
-    expect(
-      probe({
-        config: {
-          models: {
-            providers: {
-              "google-antigravity-cli": { models: [{ id: "gemini-3.7-flash" }] },
-            },
-          },
-        },
-      }),
-    ).toMatch(/configured with 1 model/);
+    expect(probe({ config: { models: { providers: { [ID]: { models: [] } } } } })).toBeNull();
+    expect(probe({ config: { models: { providers: { [ID]: { models: [{ id: "gemini-4-hydrogen" }] } } } } })).toMatch(
+      /configured with 1 model/,
+    );
   });
 
-  it("registers before_prompt_build through the typed hook API", () => {
-    const on = vi.fn();
-    registerAntigravityCatchUpHook({ on } as any);
-
-    expect(on).toHaveBeenCalledWith(
-      "before_prompt_build",
-      expect.any(Function),
-      expect.objectContaining({
-        registrationId: "google-antigravity-cli:catch-up",
+  it("skips what the host or the config rules out, and survives a failing registration", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const api = fakeApi({
+      pluginConfig: { sessionCatalog: { enabled: false } },
+      registerTool: undefined,
+      registerProvider: vi.fn(() => {
+        throw new Error("boom");
       }),
-    );
+    });
+    plugin.register!(api as never);
+    expect(api.registerSessionCatalog).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("registerProvider failed: boom"));
+    // Everything after the failure still registered.
+    expect(api.registerCliBackend).toHaveBeenCalled();
+    expect(api.registerCommand).toHaveBeenCalled();
+    error.mockRestore();
+  });
+});
+
+describe("cross-provider catch-up hook", () => {
+  const messages = [
+    { role: "user", content: "first" },
+    { role: "assistant", provider: ID, content: "agy answer" },
+    { role: "user", content: "question for claude" },
+    { role: "assistant", provider: "anthropic", content: "claude answer" },
+  ];
+  const run = async (ctx: Record<string, unknown>, event: Record<string, unknown> = {}) => {
+    const on = vi.fn();
+    registerAntigravityCatchUpHook({ on } as never);
+    const handler = on.mock.calls[0]![1];
+    return await handler({ prompt: "back to agy", messages, ...event }, ctx);
+  };
+
+  it("hands a resumed agy conversation the turns another provider ran", async () => {
+    const result = await run({ modelProviderId: ID });
+    expect(result.prependContext).toContain("<turns_you_missed>");
+    expect(result.prependContext).toContain("Assistant: claude answer");
+    expect(result.prependContext).not.toContain("agy answer");
+  });
+
+  it("stays quiet for other providers and when OpenClaw seeds a fresh conversation with the history", async () => {
+    expect(await run({ modelProviderId: "anthropic" })).toBeUndefined();
+    expect(
+      await run({ modelProviderId: ID }, { continuity: { state: "invalidated", history: "included" } }),
+    ).toBeUndefined();
+    expect(await run({ modelProviderId: ID }, { continuity: { state: "fresh", history: "included" } })).toBeUndefined();
+    // A resumed conversation, or a fresh one without the history, still needs it.
+    expect(await run({ modelProviderId: ID }, { continuity: { state: "resumed", history: "included" } })).toBeDefined();
+    expect(await run({ modelProviderId: ID }, { continuity: { state: "fresh", history: "none" } })).toBeDefined();
   });
 });

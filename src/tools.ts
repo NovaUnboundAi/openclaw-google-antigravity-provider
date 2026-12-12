@@ -1,38 +1,37 @@
-// Custom transcript-tools for the google-antigravity-cli plugin.
+// Owner-only agent tools over agy's on-disk conversation store.
 //
-// Registered via `api.registerTool(factory, { names })` from index.ts.
-// Codex ships seven of these; we ship three — the ones that are useful
-// without an app-server: read agy's on-disk conversation catalog, get a
-// specific transcript, and forcibly drop the CLI binding for the
-// current turn so the next agy invocation starts a fresh conversation
-// (the resume-guard cap does this automatically for oversized dbs, but
-// a user may want to trigger it explicitly).
+// Registered via `api.registerTool(factory, { names })` from index.ts: list
+// agy's conversations, read one transcript, and move a conversation's state
+// aside so the next turn starts a fresh agy conversation.
 
-import fsp from "node:fs/promises";
-import path from "node:path";
 import type {
   AnyAgentTool,
   OpenClawPluginToolContext,
   OpenClawPluginToolFactory,
 } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveAntigravityDataDir } from "./backend.js";
 import {
   conversationSummaryLabel,
+  isConversationId,
+  matchesSummarySearch,
   readAntigravityConversationSummaries,
   readAntigravityConversationTranscript,
+  resetConversation,
   summaryPrimaryCwd,
-  type AntigravityConversationSummary,
-} from "./session-catalog-sources.js";
+} from "./session-catalog-sources.ts";
+
+export const ANTIGRAVITY_TOOL_NAMES = [
+  "antigravity_conversations_list",
+  "antigravity_conversation_read",
+  "antigravity_reset_binding",
+];
 
 // Plain JSON-schema literals rather than a typebox import. The plugin
 // runtime loader doesn't hoist arbitrary transitive deps out of
 // openclaw's node_modules, so importing `typebox` here throws
 // `Cannot find module 'typebox'` at plugin load time and takes the
 // whole plugin down with it (provider, session catalog, everything).
-// `openclaw/plugin-sdk` accepts any TSchema-shaped object — the
-// literals below match what `Type.Object(...)` would produce.
-type SchemaLiteral = Record<string, unknown>;
-const ListParams: SchemaLiteral = {
+const conversationIdSchema = { type: "string", minLength: 8, maxLength: 64 };
+const ListParams = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -40,28 +39,21 @@ const ListParams: SchemaLiteral = {
     search: { type: "string", maxLength: 200 },
   },
 };
-type ListParamsType = { limit?: number; search?: string };
-
-const ReadParams: SchemaLiteral = {
+const ReadParams = {
   type: "object",
   additionalProperties: false,
   required: ["conversationId"],
   properties: {
-    conversationId: { type: "string", minLength: 8, maxLength: 64 },
+    conversationId: conversationIdSchema,
     limit: { type: "integer", minimum: 1, maximum: 500 },
   },
 };
-type ReadParamsType = { conversationId: string; limit?: number };
-
-const ResetParams: SchemaLiteral = {
+const ResetParams = {
   type: "object",
   additionalProperties: false,
   required: ["conversationId"],
-  properties: {
-    conversationId: { type: "string", minLength: 8, maxLength: 64 },
-  },
+  properties: { conversationId: conversationIdSchema },
 };
-type ResetParamsType = { conversationId: string };
 
 function jsonResult<T>(details: T): {
   content: Array<{ type: "text"; text: string }>;
@@ -73,33 +65,24 @@ function jsonResult<T>(details: T): {
   };
 }
 
-function summariseSummary(row: AntigravityConversationSummary) {
-  return {
-    conversationId: row.conversationId,
-    label: conversationSummaryLabel(row),
-    cwd: summaryPrimaryCwd(row),
-    stepCount: row.stepCount,
-    status: row.status,
-    lastModifiedMs: row.lastModifiedMs,
-    lastUserInputMs: row.lastUserInputMs,
-    killed: row.killed,
-  };
+// Joined into a filesystem path: reject separators and dot-segments.
+function requireConversationId(rawParams: unknown): string {
+  const conversationId = (rawParams as { conversationId?: unknown } | undefined)?.conversationId;
+  const trimmed = typeof conversationId === "string" ? conversationId.trim() : "";
+  if (!trimmed) throw new Error("conversationId is required");
+  if (!isConversationId(trimmed)) throw new Error("invalid conversationId");
+  return trimmed;
 }
 
 // All three are owner-only. agy's store holds every conversation of the
 // local user, including ones started outside OpenClaw, so listing or reading
-// it is as sensitive as `reset_binding`'s write. Returning [] from the
-// factory hides the tools from other senders entirely.
-function isOwner(ctx: OpenClawPluginToolContext): boolean {
-  return ctx.senderIsOwner === true;
-}
-
+// it is as sensitive as `reset_binding`'s write. Returning [] hides the tools
+// from other senders entirely.
 export function createAntigravityTools(
   ctx: OpenClawPluginToolContext,
-  env: NodeJS.ProcessEnv = process.env,
+  dataDir: string,
 ): AnyAgentTool[] {
-  if (!isOwner(ctx)) return [];
-  const dataDir = resolveAntigravityDataDir(env);
+  if (ctx.senderIsOwner !== true) return [];
 
   const listTool: AnyAgentTool = {
     name: "antigravity_conversations_list",
@@ -108,25 +91,24 @@ export function createAntigravityTools(
       "List agy conversations from ~/.gemini/antigravity-cli/conversation_summaries.db. Newest first. Optional `search` matches title, preview, id or workspace path.",
     parameters: ListParams,
     execute: async (_id, rawParams) => {
-      const params = (rawParams ?? {}) as ListParamsType;
-      const limit = params.limit ?? 20;
-      const search = params.search?.trim().toLowerCase() ?? "";
+      const params = (rawParams ?? {}) as { limit?: number; search?: string };
       const all = readAntigravityConversationSummaries(dataDir);
-      const filtered = search
-        ? all.filter((row) => {
-            const hay = [row.title, row.preview, row.conversationId, ...row.workspaceUris]
-              .join(" ")
-              .toLowerCase();
-            return hay.includes(search);
-          })
-        : all;
-      const rows = filtered
-        .sort((a, b) => (b.lastModifiedMs ?? 0) - (a.lastModifiedMs ?? 0))
-        .slice(0, limit)
-        .map(summariseSummary);
+      const conversations = all
+        .filter((row) => matchesSummarySearch(row, params.search))
+        .slice(0, params.limit ?? 20)
+        .map((row) => ({
+          conversationId: row.conversationId,
+          label: conversationSummaryLabel(row),
+          cwd: summaryPrimaryCwd(row),
+          stepCount: row.stepCount,
+          status: row.status,
+          lastModifiedMs: row.lastModifiedMs,
+          lastUserInputMs: row.lastUserInputMs,
+          killed: row.killed,
+        }));
       return jsonResult({
-        summary: `agy conversations: ${rows.length} of ${all.length}`,
-        conversations: rows,
+        summary: `agy conversations: ${conversations.length} of ${all.length}`,
+        conversations,
       });
     },
   };
@@ -135,18 +117,14 @@ export function createAntigravityTools(
     name: "antigravity_conversation_read",
     label: "Antigravity Conversation Read",
     description:
-      "Read one agy conversation's transcript. Returns typed items (userMessage, agentMessage, toolCall, toolResult, other) — the same shape openclaw's sidebar renders, decoded from agy's SQLite step_payload protobuf.",
+      "Read one agy conversation's transcript, newest item first. Returns typed items (userMessage, agentMessage, toolCall, toolResult, other), the same shape openclaw's sidebar renders, decoded from agy's SQLite step_payload protobuf.",
     parameters: ReadParams,
     execute: async (_id, rawParams) => {
-      const params = rawParams as ReadParamsType;
-      const conversationId = params.conversationId.trim();
-      if (!conversationId) throw new Error("conversationId is required");
-      // Joined into a filesystem path below: reject separators/dot-segments.
-      if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) throw new Error("invalid conversationId");
-      const items = await readAntigravityConversationTranscript({
+      const conversationId = requireConversationId(rawParams);
+      const { items } = await readAntigravityConversationTranscript({
         dataDir,
         conversationId,
-        limit: params.limit ?? 200,
+        limit: (rawParams as { limit?: number }).limit ?? 200,
       });
       return jsonResult({
         summary: `agy transcript: ${items.length} items from ${conversationId}`,
@@ -160,38 +138,25 @@ export function createAntigravityTools(
     name: "antigravity_reset_binding",
     label: "Antigravity Reset Binding",
     description:
-      "Force agy to start a fresh conversation on its next turn by backing up (renaming) the on-disk SQLite for the named conversation. agy loses its own history of that chat; OpenClaw's transcript is unaffected. The backup keeps the old state recoverable.",
+      "Force agy to start a fresh conversation on its next turn by backing up (renaming) the on-disk SQLite for the named conversation. agy loses its own history of that chat; OpenClaw's transcript is unaffected and seeds the new conversation. The backup keeps the old state recoverable.",
     parameters: ResetParams,
     execute: async (_id, rawParams) => {
-      if (!isOwner(ctx)) {
-        throw new Error("antigravity_reset_binding requires owner context");
-      }
-      const params = rawParams as ResetParamsType;
-      const conversationId = params.conversationId.trim();
-      if (!conversationId) throw new Error("conversationId is required");
-      // Joined into a filesystem path below: reject separators/dot-segments.
-      if (!/^[A-Za-z0-9_-]+$/.test(conversationId)) throw new Error("invalid conversationId");
-      const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
-      const backupPath = `${dbPath}.reset-${Date.now()}.bak`;
-      try {
-        await fsp.rename(dbPath, backupPath);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") {
-          return jsonResult({
-            summary: `no agy state for ${conversationId} — already fresh`,
-            conversationId,
-            reset: false,
-          });
-        }
-        throw error;
-      }
-      return jsonResult({
-        summary: `agy state for ${conversationId} moved to ${backupPath}; next turn will start a fresh conversation`,
-        conversationId,
-        reset: true,
-        backupPath,
-      });
+      const conversationId = requireConversationId(rawParams);
+      const outcome = await resetConversation(dataDir, conversationId);
+      return jsonResult(
+        outcome.reset
+          ? {
+              summary: `agy state for ${conversationId} moved to ${outcome.backupPath}; next turn will start a fresh conversation`,
+              conversationId,
+              reset: true,
+              backupPath: outcome.backupPath,
+            }
+          : {
+              summary: `no agy state for ${conversationId} — already fresh`,
+              conversationId,
+              reset: false,
+            },
+      );
     },
   };
 
@@ -199,8 +164,6 @@ export function createAntigravityTools(
 }
 
 // Exported factory suitable for `api.registerTool(...)`.
-export function antigravityToolsFactory(
-  env: NodeJS.ProcessEnv = process.env,
-): OpenClawPluginToolFactory {
-  return (ctx) => createAntigravityTools(ctx, env);
+export function antigravityToolsFactory(dataDir: string): OpenClawPluginToolFactory {
+  return (ctx) => createAntigravityTools(ctx, dataDir);
 }

@@ -1,44 +1,20 @@
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 
-export const REQUIRED_AGY_FLAGS = [
-  "--print",
-  "--model",
-  "--print-timeout",
-];
+export type AgyProbeResult = { ok: true; path: string } | { ok: false; reason: string };
 
-export type AgyProbeResult =
-  | { ok: true; helpText: string }
-  | { ok: false; reason: string };
-
-function toText(value: unknown): string {
-  if (typeof value === "string") return value;
-  return value ? (value as Buffer).toString("utf8") : "";
-}
-
-// `agy --help` phones home to Google (version + catalog warm-up) and can
-// take 30-45s on a cold cache — impractical inside a synchronous auth
-// wizard. Detect the binary via `which` / `where` instead, which is instant.
-// Full flag validation runs lazily against cached help output if provided.
-export function runAgyExistsCheck(command = "agy"): SpawnSyncReturns<string> {
-  const which = process.platform === "win32" ? "where" : "which";
-  return spawnSync(which, [command], {
+// Checks that an `agy` binary is on PATH. `agy --help` phones home and can
+// take 30-45 s on a cold cache, which is impractical inside a synchronous
+// auth wizard, so this only asks `which` / `where`. Whether agy is signed in
+// shows up on the first turn or `agy models` call.
+function findAgyOnPath(command = "agy"): SpawnSyncReturns<string> {
+  return spawnSync(process.platform === "win32" ? "where" : "which", [command], {
     encoding: "utf8",
     timeout: 5_000,
     maxBuffer: 1024 * 1024,
   });
 }
 
-// Preserved for callers that want the full help text (e.g. maintenance
-// commands). Uses a generous timeout because agy contacts Google.
-export function runAgyHelp(command = "agy"): SpawnSyncReturns<string> {
-  return spawnSync(command, ["--help"], {
-    encoding: "utf8",
-    timeout: 60_000,
-    maxBuffer: 1024 * 1024,
-  });
-}
-
-// `which agy` runs on every synthetic-auth resolution; installing or removing
+// The probe runs on every synthetic-auth resolution; installing or removing
 // agy is rare, so a short cache avoids spawning a process per request.
 const PROBE_CACHE_TTL_MS = 60_000;
 let cachedProbe: { result: AgyProbeResult; expiresAt: number } | undefined;
@@ -47,59 +23,33 @@ export function clearAgyProbeCache(): void {
   cachedProbe = undefined;
 }
 
+// Pass `runner` to evaluate a specific lookup result; that path is not cached.
 export function probeAgy(
   runner?: () => SpawnSyncReturns<string>,
   now: () => number = Date.now,
 ): AgyProbeResult {
-  if (!runner) {
-    if (cachedProbe && cachedProbe.expiresAt > now()) return cachedProbe.result;
-    const result = evaluateProbe(runAgyExistsCheck());
-    cachedProbe = { result, expiresAt: now() + PROBE_CACHE_TTL_MS };
-    return result;
-  }
-  return evaluateProbe(runner());
+  if (runner) return evaluateProbe(runner());
+  if (cachedProbe && cachedProbe.expiresAt > now()) return cachedProbe.result;
+  const result = evaluateProbe(findAgyOnPath());
+  cachedProbe = { result, expiresAt: now() + PROBE_CACHE_TTL_MS };
+  return result;
 }
 
 function evaluateProbe(result: SpawnSyncReturns<string>): AgyProbeResult {
   if (result.error) {
+    return { ok: false, reason: `agy CLI not found on PATH: ${result.error.message}` };
+  }
+  const found = String(result.stdout ?? "").trim().split(/\r?\n/, 1)[0] ?? "";
+  if (result.status !== 0 || !found) {
+    const stderr = String(result.stderr ?? "").trim();
     return {
       ok: false,
-      reason: `agy CLI not found on PATH: ${result.error.message}`,
+      reason:
+        `agy not found on PATH (exit ${String(result.status)})` +
+        (stderr
+          ? `: ${stderr}`
+          : ". Install it from https://antigravity.google/docs/cli/install/ and sign in by running `agy` once."),
     };
   }
-  const stdout = toText(result.stdout).trim();
-  const stderr = toText(result.stderr).trim();
-
-  // Legacy runner shape (agy --help): status 0 + flag list in stdout.
-  // Backwards-compat for callers/tests that inject the full help output.
-  if (stdout.startsWith("Usage:") || REQUIRED_AGY_FLAGS.some((flag) => stdout.includes(flag))) {
-    if (result.status !== 0) {
-      return {
-        ok: false,
-        reason: stderr
-          ? `agy exited with status ${String(result.status)}: ${stderr}`
-          : `agy exited with status ${String(result.status)}`,
-      };
-    }
-    const helpText = [stdout, stderr].join("\n").trim();
-    const missingFlags = REQUIRED_AGY_FLAGS.filter((flag) => !helpText.includes(flag));
-    if (missingFlags.length > 0) {
-      return {
-        ok: false,
-        reason: `agy --help is missing required flags: ${missingFlags.join(", ")}`,
-      };
-    }
-    return { ok: true, helpText };
-  }
-
-  // New runner shape (which agy): status 0 + resolved path in stdout.
-  if (result.status !== 0) {
-    return {
-      ok: false,
-      reason: stderr
-        ? `agy not found on PATH (exit ${String(result.status)}): ${stderr}`
-        : `agy not found on PATH (exit ${String(result.status)}). Install it from https://antigravity.google/docs/cli/install/ and sign in by running \`agy\` once.`,
-    };
-  }
-  return { ok: true, helpText: stdout };
+  return { ok: true, path: found };
 }

@@ -1,32 +1,19 @@
 import type { ProviderPlugin } from "openclaw/plugin-sdk/plugin-entry";
+import { buildGoogleAntigravityProvider } from "./provider.ts";
 
-import {
-  buildAntigravityProviderCatalog,
-  buildAntigravityRuntimeCatalog,
-  GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-} from "./index.js";
-import { probeAgy } from "./probe.js";
-
-const providerId = "google-antigravity-cli";
+// Lightweight provider entry (`providerCatalogEntry` in the manifest): the
+// catalogs and synthetic auth of the full provider, without the auth wizard.
+const { id, label, docsPath, catalog, staticCatalog, resolveSyntheticAuth } =
+  buildGoogleAntigravityProvider();
 
 const providerDiscovery: ProviderPlugin = {
-  id: providerId,
-  label: "Google Antigravity CLI",
-  docsPath: "/gateway/cli-backends",
+  id,
+  label,
+  docsPath,
   auth: [],
-  catalog: buildAntigravityRuntimeCatalog(providerId),
-  staticCatalog: {
-    order: "simple",
-    run: async () => ({ provider: buildAntigravityProviderCatalog(providerId) }),
-  },
-  resolveSyntheticAuth: () =>
-    probeAgy().ok
-      ? {
-          apiKey: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-          source: "local agy runtime",
-          mode: "api-key",
-        }
-      : null,
+  catalog,
+  staticCatalog,
+  resolveSyntheticAuth,
 };
 
 export default providerDiscovery;

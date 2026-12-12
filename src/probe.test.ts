@@ -1,71 +1,26 @@
+import type { SpawnSyncReturns } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { probeAgy, REQUIRED_AGY_FLAGS } from "./probe.js";
+import { probeAgy } from "./probe.ts";
+
+const lookup = (fields: Partial<SpawnSyncReturns<string>>) => () =>
+  ({ status: 0, stdout: "", stderr: "", output: [], pid: 1, signal: null, ...fields }) as SpawnSyncReturns<string>;
 
 describe("probeAgy", () => {
-  it("succeeds when all required flags are present", () => {
-    const mockRunner = () => ({
-      status: 0,
-      stdout: "Usage: agy [options]\n--print\n--model\n--print-timeout",
-      stderr: "",
-      output: [],
-      pid: 1234,
-      signal: null,
-    });
-
-    const result = probeAgy(mockRunner);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.helpText).toContain("--print-timeout");
-    }
+  it("reports where agy was found", () => {
+    expect(probeAgy(lookup({ stdout: "/home/u/.local/bin/agy\n" }))).toEqual({ ok: true, path: "/home/u/.local/bin/agy" });
   });
 
-  it("fails when required flags are missing", () => {
-    const mockRunner = () => ({
-      status: 0,
-      stdout: "Usage: agy [options]\n--print\n--model",
-      stderr: "",
-      output: [],
-      pid: 1234,
-      signal: null,
+  it("explains how to install agy when it is not on PATH", () => {
+    const notFound = probeAgy(lookup({ status: 1 }));
+    expect(notFound).toMatchObject({ ok: false });
+    expect(!notFound.ok && notFound.reason).toMatch(/not found on PATH \(exit 1\).*antigravity\.google\/docs\/cli\/install/);
+    expect(probeAgy(lookup({ status: 1, stderr: "which: no agy in (/usr/bin)" }))).toEqual({
+      ok: false,
+      reason: "agy not found on PATH (exit 1): which: no agy in (/usr/bin)",
     });
-
-    const result = probeAgy(mockRunner);
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.reason).toContain("missing required flags: --print-timeout");
-    }
-  });
-
-  it("reports not-found when the existence check exits non-zero", () => {
-    const mockRunner = () => ({
-      status: 1,
-      stdout: "",
-      stderr: "command not found",
-      output: [],
-      pid: 1234,
-      signal: null,
+    expect(probeAgy(lookup({ error: new Error("spawnSync which ENOENT") }))).toEqual({
+      ok: false,
+      reason: "agy CLI not found on PATH: spawnSync which ENOENT",
     });
-
-    const result = probeAgy(mockRunner);
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.reason).toContain("not found on PATH");
-    }
-  });
-
-  it("succeeds when `which agy` returns a resolved path", () => {
-    const mockRunner = () => ({
-      status: 0,
-      stdout: "/usr/local/bin/agy\n",
-      stderr: "",
-      output: [],
-      pid: 1234,
-      signal: null,
-    });
-    const result = probeAgy(mockRunner);
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.helpText).toContain("/usr/local/bin/agy");
-    }
   });
 });

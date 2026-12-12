@@ -15,7 +15,10 @@
 const MIN_TEXT_LENGTH = 16;
 const PRINTABLE_RATIO_THRESHOLD = 0.85;
 
-function readVarint(view: Uint8Array, offset: number): { value: bigint; next: number } | null {
+export function readVarint(
+  view: Uint8Array,
+  offset: number,
+): { value: bigint; next: number } | null {
   let value = 0n;
   let shift = 0n;
   let next = offset;
@@ -118,13 +121,10 @@ function* walk(
         // Try to decode as a submessage first (recurse) — this surfaces
         // strings nested inside message wrappers without duplicating the
         // outer bytes as garbage text.
-        let recursed = false;
         if (length >= 2 && depth < maxDepth) {
           const firstByte = slice[0]!;
-          const firstWire = firstByte & 0x7;
-          if (firstWire <= 5 && (firstByte >> 3) > 0) {
+          if ((firstByte & 0x7) <= 5 && firstByte >> 3 > 0) {
             yield* walk(slice, depth + 1, maxDepth, minLength);
-            recursed = true;
           }
         }
 
@@ -133,10 +133,6 @@ function* walk(
           if (decoded !== null && decoded.trim().length >= minLength) {
             yield decoded;
           }
-        }
-
-        if (!recursed) {
-          // no-op — the printable check above already handled emission
         }
         break;
       }

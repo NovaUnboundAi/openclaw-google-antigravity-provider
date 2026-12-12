@@ -50,6 +50,9 @@
     "mediaUnderstandingProviders": [
       "google-antigravity-cli"
     ],
+    "usageProviders": [
+      "google-antigravity-cli"
+    ],
     "conversationAccess": [
       "read"
     ]
@@ -57,7 +60,7 @@
   "cliCommands": [
     {
       "name": "antigravity",
-      "description": "Inspect and reset local agy conversation state (list / status / reset)",
+      "description": "Check agy quota and models, inspect and reset local agy conversation state (usage / models / list / status / reset)",
       "hasSubcommands": true
     }
   ],
@@ -178,7 +181,7 @@
       },
       "userDataDir": {
         "type": "string",
-        "description": "Where the plugin looks for agy's conversation store (default: ~/.gemini/antigravity-cli). agy itself always uses its default location; only set this if you moved that directory. Overridden by ANTIGRAVITY_USER_DATA_DIR."
+        "description": "Where the plugin looks for agy's conversation store (default: ~/.gemini/antigravity-cli), for the session catalog, the agent tools, /antigravity and the resume size cap. agy itself always uses its default location; only set this if you moved that directory. Overridden by ANTIGRAVITY_USER_DATA_DIR."
       },
       "maxResumeDbBytes": {
         "oneOf": [

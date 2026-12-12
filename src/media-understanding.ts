@@ -11,47 +11,29 @@
 // The throwaway agy conversation is deleted afterwards so it does not show up
 // in the session catalog.
 
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { MediaUnderstandingProviderPlugin } from "openclaw/plugin-sdk/plugin-entry";
-import { GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID, modelRequiresEffortFlag } from "./backend.js";
-
-// The Request/Result types aren't re-exported from the SDK barrel we
-// depend on, so mirror the fields we actually read. Keep in sync with
-// packages/plugin-sdk/dist/src/media-understanding/types.d.ts —
-// tests pin the fields we consume.
-type ImageDescriptionRequest = {
-  buffer: Buffer;
-  fileName: string;
-  mime?: string;
-  prompt?: string;
-  maxTokens?: number;
-  timeoutMs: number;
-  signal?: AbortSignal;
-  profile?: string;
-  preferredProfile?: string;
-  authStore?: unknown;
-  agentDir: string;
-  cfg: unknown;
-  model: string;
-  provider: string;
-};
-type ImageDescriptionResult = { text: string; model?: string };
-type ImagesDescriptionRequest = ImageDescriptionRequest & {
-  images: Array<{ buffer: Buffer; fileName: string; mime?: string }>;
-};
-type ImagesDescriptionResult = { text: string; model?: string };
+import type {
+  ImageDescriptionRequest,
+  ImageDescriptionResult,
+  ImagesDescriptionRequest,
+  ImagesDescriptionResult,
+  MediaUnderstandingProvider,
+} from "openclaw/plugin-sdk/media-understanding";
+import { runAgy, type AgyRunner } from "./agy-exec.ts";
+import {
+  GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID,
+  modelRequiresEffortFlag,
+  parseGoogleAntigravityJsonlEvent,
+} from "./backend.ts";
+import { isConversationId } from "./session-catalog-sources.ts";
 
 export const ANTIGRAVITY_MEDIA_UNDERSTANDING_ID = "google-antigravity-cli";
 
 const DEFAULT_VISION_MODEL = GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID;
 const DEFAULT_PROMPT =
   "Describe the attached image in detail. Cover subject, composition, notable objects, any visible text, and inferred context. Reply in plain prose.";
-// Output beyond this is dropped; a description is never this long.
-const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
-
 function safeFileName(name: string): string {
   return name.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 128) || "image.bin";
 }
@@ -71,129 +53,42 @@ function extForMime(mime?: string, fallback?: string): string {
   }
 }
 
-export type RunAgyOptions = {
-  readonly command: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly env: NodeJS.ProcessEnv;
-  readonly timeoutMs: number;
-  readonly signal?: AbortSignal;
-};
-
-function collectBounded(stream: NodeJS.ReadableStream | null, chunks: Buffer[]): void {
-  let size = 0;
-  stream?.on("data", (d: Buffer) => {
-    if (size >= MAX_OUTPUT_BYTES) return;
-    const room = MAX_OUTPUT_BYTES - size;
-    const piece = d.length > room ? d.subarray(0, room) : d;
-    chunks.push(piece);
-    size += piece.length;
-  });
-}
-
-async function runAgy(options: RunAgyOptions): Promise<string> {
-  const { command, args, cwd, env, timeoutMs, signal } = options;
-  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-  return await new Promise<string>((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    const chunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    collectBounded(child.stdout, chunks);
-    collectBounded(child.stderr, errChunks);
-    const stop = () => {
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
-    };
-    const timer = setTimeout(stop, timeoutMs);
-    timer.unref();
-    let aborted = false;
-    const onAbort = () => {
-      aborted = true;
-      stop();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    child.on("error", (err) => {
-      done();
-      reject(err);
-    });
-    child.on("close", (code, sig) => {
-      done();
-      if (aborted) return reject(new DOMException("Aborted", "AbortError"));
-      const stdout = Buffer.concat(chunks).toString("utf8");
-      if (code === 0) return resolve(stdout);
-      const stderr = Buffer.concat(errChunks).toString("utf8").trim();
-      const reason = sig ? `killed by ${sig}` : `exited ${code}`;
-      reject(new Error(`agy image-description ${reason}: ${stderr || "(no stderr)"}`));
-    });
-  });
-}
-
-// Pulls the reply and conversation id out of agy's stream-json output. Falls
-// back to the raw text when the output is not stream-json (older CLIs).
-function parseStreamJson(stdout: string): { text: string; conversationId?: string; error?: string } {
+// Pulls the reply and conversation id out of agy's stream-json output, using
+// the same parser as agent turns. Output that is not stream-json at all is
+// taken as the reply text.
+function readReply(stdout: string): { text: string; conversationId?: string; error?: string } {
   let text = "";
   let deltas = "";
   let conversationId: string | undefined;
   let error: string | undefined;
-  let sawJson = false;
-  for (const raw of stdout.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line.startsWith("{")) continue;
-    let record: any;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    sawJson = true;
-    if (typeof record?.conversation_id === "string") conversationId ??= record.conversation_id;
-    const step = record?.step_update;
-    if (step?.step_type === "agent_response" && typeof step.text_delta === "string") {
-      deltas += step.text_delta;
-    }
-    const result = record?.result;
-    if (record?.event === "result" && result) {
-      if (typeof result.conversation_id === "string") conversationId = result.conversation_id;
-      if (typeof result.response === "string") text = result.response;
-      if (result.status === "ERROR" || result.status === "FAILED") {
-        error = String(result.error ?? result.message ?? "agy reported an error");
+  let sawEvent = false;
+  for (const line of stdout.split(/\r?\n/)) {
+    const parsed = parseGoogleAntigravityJsonlEvent(line);
+    if (parsed == null) continue;
+    sawEvent = true;
+    for (const event of Array.isArray(parsed) ? parsed : [parsed]) {
+      if (event.kind === "sessionId") conversationId ??= event.sessionId;
+      else if (event.kind === "text") deltas += event.text;
+      else if (event.kind === "result") {
+        conversationId = event.sessionId ?? conversationId;
+        text = event.text ?? text;
+        error = event.errorText ?? error;
       }
     }
   }
-  if (!sawJson) return { text: stdout.trim() };
-  return { text: (text || deltas).trim(), ...(conversationId ? { conversationId } : {}), ...(error ? { error } : {}) };
-}
-
-// Kept for tests and older callers: prose from text or stream-json output.
-function extractProse(stdout: string): string {
-  return parseStreamJson(stdout).text;
-}
-
-async function deleteConversation(
-  execute: typeof runAgy,
-  command: string,
-  env: NodeJS.ProcessEnv,
-  id: string,
-): Promise<void> {
-  if (!/^[0-9a-f-]{36}$/i.test(id)) return;
-  await execute({
-    command,
-    args: ["conversations", "clean", "--yes", id],
-    cwd: os.tmpdir(),
-    env,
-    timeoutMs: 30_000,
-  }).catch(() => undefined);
+  if (!sawEvent) return { text: stdout.trim() };
+  return {
+    text: (text || deltas).trim(),
+    ...(conversationId ? { conversationId } : {}),
+    ...(error ? { error } : {}),
+  };
 }
 
 export function buildAntigravityMediaUnderstandingProvider(options: {
   readonly resolveCommand?: () => string;
   readonly env?: NodeJS.ProcessEnv;
-  readonly run?: typeof runAgy;
-} = {}): MediaUnderstandingProviderPlugin {
+  readonly run?: AgyRunner;
+} = {}): MediaUnderstandingProvider {
   const env = options.env ?? process.env;
   const command = options.resolveCommand?.() ?? "agy";
   const execute = options.run ?? runAgy;
@@ -240,7 +135,7 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
       ];
       if (modelRequiresEffortFlag(model)) args.push("--effort", "low");
 
-      const stdout = await execute({
+      const result = await execute({
         command,
         args,
         cwd: workspace,
@@ -248,12 +143,25 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
         timeoutMs,
         ...(req.signal ? { signal: req.signal } : {}),
       });
-      const parsed = parseStreamJson(stdout);
-      conversationId = parsed.conversationId;
-      if (parsed.error && !parsed.text) throw new Error(`agy image-description failed: ${parsed.error}`);
-      return { text: parsed.text || "(agy returned no describable text)", model };
+      const reply = readReply(result.stdout);
+      conversationId = reply.conversationId;
+      const failure =
+        reply.error ??
+        (result.exitCode === 0
+          ? undefined
+          : `agy exited ${result.exitCode ?? "on a signal"}: ${result.stderr.trim() || "(no stderr)"}`);
+      if (failure) throw new Error(`agy image-description failed: ${failure}`);
+      return { text: reply.text || "(agy returned no describable text)", model };
     } finally {
-      if (conversationId) await deleteConversation(execute, command, env, conversationId);
+      if (conversationId && isConversationId(conversationId)) {
+        await execute({
+          command,
+          args: ["conversations", "clean", "--yes", conversationId],
+          cwd: os.tmpdir(),
+          env,
+          timeoutMs: 30_000,
+        }).catch(() => undefined);
+      }
       // Log cleanup failures so orphan temp workspaces don't accumulate
       // silently.
       await fs.rm(created, { recursive: true, force: true }).catch((error) => {
@@ -267,35 +175,19 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
     }
   };
 
+  // agy has no batch image input, so images are described one after another.
   const describeImages = async (
     req: ImagesDescriptionRequest,
   ): Promise<ImagesDescriptionResult> => {
-    // Simple: describe each image sequentially, concatenate the prose.
-    // agy has no batch image API so this is the honest interpretation.
+    const { images, ...shared } = req;
     const parts: string[] = [];
-    let modelHint: string | undefined;
-    for (let i = 0; i < req.images.length; i += 1) {
-      const image = req.images[i]!;
-      const per = await describeImage({
-        buffer: image.buffer,
-        fileName: image.fileName,
-        mime: image.mime,
-        prompt: req.prompt,
-        maxTokens: req.maxTokens,
-        timeoutMs: req.timeoutMs,
-        ...(req.signal ? { signal: req.signal } : {}),
-        profile: req.profile,
-        preferredProfile: req.preferredProfile,
-        authStore: req.authStore,
-        agentDir: req.agentDir,
-        cfg: req.cfg,
-        model: req.model,
-        provider: req.provider,
-      });
-      parts.push(`Image ${i + 1}: ${per.text}`);
-      modelHint = modelHint ?? per.model;
+    let model: string | undefined;
+    for (const [index, image] of images.entries()) {
+      const one = await describeImage({ ...shared, ...image });
+      parts.push(`Image ${index + 1}: ${one.text}`);
+      model ??= one.model;
     }
-    return { text: parts.join("\n\n"), ...(modelHint ? { model: modelHint } : {}) };
+    return { text: parts.join("\n\n"), ...(model ? { model } : {}) };
   };
 
   return {
@@ -304,9 +196,8 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
     defaultModels: { image: DEFAULT_VISION_MODEL },
     describeImage,
     describeImages,
-  } as MediaUnderstandingProviderPlugin;
+  };
 }
 
-// Exported for tests that want to inspect the prose extractor without
-// touching agy.
-export const _test = { extractProse, parseStreamJson, safeFileName, extForMime };
+// Exported for tests.
+export const _test = { readReply, safeFileName, extForMime };

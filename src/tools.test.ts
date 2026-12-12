@@ -1,132 +1,67 @@
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAntigravityTools } from "./tools.js";
+import { agentStep, makeAgyStore, seedSteps, seedSummaries, userStep } from "./testing/agy-store.ts";
+import { ANTIGRAVITY_TOOL_NAMES, createAntigravityTools } from "./tools.ts";
 
-function makeDataDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-tools-"));
-  fs.mkdirSync(path.join(dir, "conversations"), { recursive: true });
-  return dir;
+let dataDir = "";
+beforeEach(() => {
+  dataDir = makeAgyStore();
+  seedSummaries(dataDir, [
+    { conversationId: "conv-older", title: "Deploy script", lastModified: "2026-09-01T00:00:00Z" },
+    { conversationId: "conv-newer", title: "Refactor plan", stepCount: 2, lastModified: "2026-09-02T00:00:00Z" },
+  ]);
+});
+afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+function run(name: string, params: Record<string, unknown> = {}) {
+  const tool = createAntigravityTools({ senderIsOwner: true } as never, dataDir).find((t) => t.name === name)!;
+  return tool.execute("call-1", params as never).then((result) => result.details as Record<string, any>);
 }
 
-function seedSummary(dataDir: string, id: string, title: string, modified = "2026-09-01T00:00:00Z") {
-  const dbPath = path.join(dataDir, "conversation_summaries.db");
-  const isNew = !fs.existsSync(dbPath);
-  const db = new DatabaseSync(dbPath);
-  if (isNew) {
-    db.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL DEFAULT "",
-        preview TEXT NOT NULL DEFAULT "",
-        step_count INTEGER NOT NULL DEFAULT 0,
-        last_modified_time DATETIME NOT NULL,
-        workspace_uris TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT "",
-        source TEXT NOT NULL DEFAULT "",
-        project_id TEXT NOT NULL DEFAULT "",
-        agent_name TEXT NOT NULL DEFAULT "",
-        parent_conversation_id TEXT NOT NULL DEFAULT "",
-        nesting_depth INTEGER NOT NULL DEFAULT 0,
-        battle_id TEXT NOT NULL DEFAULT "",
-        winning_conversation_id TEXT NOT NULL DEFAULT "",
-        not_fully_idle NUMERIC NOT NULL DEFAULT false,
-        killed NUMERIC NOT NULL DEFAULT false,
-        last_user_input_time DATETIME NOT NULL,
-        last_user_input_step_index INTEGER NOT NULL DEFAULT -1,
-        app_data_dir TEXT NOT NULL DEFAULT ""
-      )
-    `);
-  }
-  db.prepare(
-    `INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
-     VALUES (?, ?, ?, '[]', ?, 'antigravity-cli')`,
-  ).run(id, title, modified, modified);
-  db.close();
-}
-
-describe("antigravity custom tools", () => {
-  let dataDir: string;
-  beforeEach(() => {
-    dataDir = makeDataDir();
-  });
-  afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-
-  function tools(overrideEnv: Record<string, string> = {}) {
-    return createAntigravityTools(
-      { senderIsOwner: true } as any,
-      { ANTIGRAVITY_USER_DATA_DIR: dataDir, ...overrideEnv } as any,
+describe("antigravity agent tools", () => {
+  it("offers the three tools to the owner and none to anyone else", () => {
+    expect(createAntigravityTools({ senderIsOwner: true } as never, dataDir).map((t) => t.name)).toEqual(
+      ANTIGRAVITY_TOOL_NAMES,
     );
-  }
-
-  it("lists agy conversations newest-first with a summary line", async () => {
-    seedSummary(dataDir, "old-conv-id", "Older chat", "2026-08-01T10:00:00Z");
-    seedSummary(dataDir, "new-conv-id", "Newer chat", "2026-09-08T10:00:00Z");
-    const [list] = tools();
-    const result = await list!.execute("call1", {}, undefined, () => {});
-    const details = (result as any).details;
-    expect(details.summary).toBe("agy conversations: 2 of 2");
-    expect(details.conversations.map((c: any) => c.conversationId)).toEqual([
-      "new-conv-id",
-      "old-conv-id",
-    ]);
+    expect(createAntigravityTools({ senderIsOwner: false } as never, dataDir)).toEqual([]);
+    expect(createAntigravityTools({} as never, dataDir)).toEqual([]);
   });
 
-  it("filters the list by search substring", async () => {
-    seedSummary(dataDir, "aa", "Fix telegram bug");
-    seedSummary(dataDir, "bb", "Unrelated work");
-    const [list] = tools();
-    const result = await list!.execute("call1", { search: "telegram" }, undefined, () => {});
-    const details = (result as any).details;
-    expect(details.conversations).toHaveLength(1);
-    expect(details.conversations[0].label).toBe("Fix telegram bug");
+  it("lists conversations newest first, with search and a limit", async () => {
+    const all = await run("antigravity_conversations_list");
+    expect(all.summary).toBe("agy conversations: 2 of 2");
+    expect(all.conversations.map((c: { conversationId: string }) => c.conversationId)).toEqual(["conv-newer", "conv-older"]);
+    expect(all.conversations[0]).toMatchObject({ label: "Refactor plan", stepCount: 2, killed: false });
+
+    expect((await run("antigravity_conversations_list", { search: "deploy" })).conversations).toHaveLength(1);
+    expect((await run("antigravity_conversations_list", { limit: 1 })).summary).toBe("agy conversations: 1 of 2");
   });
 
-  it("read tool returns an empty transcript when the conversation db is missing", async () => {
-    const [, read] = tools();
-    const result = await read!.execute(
-      "call1",
-      { conversationId: "does-not-exist-1234" },
-      undefined,
-      () => {},
-    );
-    const details = (result as any).details;
-    expect(details.conversationId).toBe("does-not-exist-1234");
-    expect(details.items).toEqual([]);
+  it("reads a transcript newest first", async () => {
+    seedSteps(dataDir, "conv-newer", [userStep("What is the plan?"), agentStep("Refactor in two steps.")]);
+    expect(await run("antigravity_conversation_read", { conversationId: "conv-newer", limit: 1 })).toEqual({
+      summary: "agy transcript: 1 items from conv-newer",
+      conversationId: "conv-newer",
+      items: [{ kind: "agentMessage", text: "Refactor in two steps.", stepIndex: 1 }],
+    });
   });
 
-  it("reset_binding renames the on-disk db and reports the backup path", async () => {
-    const conversationId = "12345678-abcd-abcd-abcd-abcdef123456";
-    const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
-    fs.writeFileSync(dbPath, Buffer.from("polluted data"));
-    const [, , reset] = tools();
-    const result = await reset!.execute("call1", { conversationId }, undefined, () => {});
-    const details = (result as any).details;
-    expect(details.reset).toBe(true);
-    expect(details.backupPath).toMatch(new RegExp(`\\.reset-\\d+\\.bak$`));
+  it("moves a conversation's state aside so the next turn starts fresh", async () => {
+    const dbPath = seedSteps(dataDir, "conv-newer", [userStep("hello there friend")]);
+    const outcome = await run("antigravity_reset_binding", { conversationId: "conv-newer" });
+    expect(outcome).toMatchObject({ reset: true, conversationId: "conv-newer" });
+    expect(outcome.backupPath).toMatch(/conv-newer\.db\.reset-\d+\.bak$/);
     expect(fs.existsSync(dbPath)).toBe(false);
-    expect(fs.existsSync(details.backupPath)).toBe(true);
+    expect(fs.existsSync(outcome.backupPath)).toBe(true);
+
+    expect(await run("antigravity_reset_binding", { conversationId: "conv-newer" })).toMatchObject({ reset: false });
   });
 
-  it("reset_binding is a no-op when there's no existing db", async () => {
-    const [, , reset] = tools();
-    const result = await reset!.execute(
-      "call1",
-      { conversationId: "never-existed-1234" },
-      undefined,
-      () => {},
-    );
-    expect((result as any).details.reset).toBe(false);
-  });
-
-  it("offers none of the tools to a sender who is not the owner", () => {
-    // agy's store holds every local conversation, not just OpenClaw's.
-    const nonOwnerTools = createAntigravityTools(
-      { senderIsOwner: false } as any,
-      { ANTIGRAVITY_USER_DATA_DIR: dataDir } as any,
-    );
-    expect(nonOwnerTools).toEqual([]);
-  });
+  it.each(["antigravity_conversation_read", "antigravity_reset_binding"])(
+    "%s refuses an id that could leave the conversations directory",
+    async (name) => {
+      await expect(run(name, { conversationId: "../../etc/passwd" })).rejects.toThrow("invalid conversationId");
+      await expect(run(name, { conversationId: "   " })).rejects.toThrow("conversationId is required");
+    },
+  );
 });

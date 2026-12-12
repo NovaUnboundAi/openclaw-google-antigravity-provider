@@ -31,8 +31,6 @@ export function defaultCatchUpMaxChars(
   return platform === "win32" ? WINDOWS_CATCH_UP_MAX_CHARS : DEFAULT_CATCH_UP_MAX_CHARS;
 }
 
-export type TranscriptRole = "user" | "assistant" | "toolResult" | "compactionSummary";
-
 export type CatchUpMessage = {
   readonly role?: string;
   readonly provider?: string;
@@ -49,7 +47,7 @@ function normalizeProviderId(value: unknown): string {
 // Mirrors openclaw's own history rendering: strings pass through, content
 // arrays contribute their text blocks, everything else (thinking, tool calls,
 // images) is dropped.
-export function extractMessageText(content: unknown): string {
+function extractMessageText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
   return content
@@ -77,7 +75,7 @@ function roleLabel(role: string | undefined): string | undefined {
   }
 }
 
-export function renderCatchUpMessage(message: CatchUpMessage): string | undefined {
+function renderCatchUpMessage(message: CatchUpMessage): string | undefined {
   const label = roleLabel(message.role);
   if (!label) return undefined;
   const text =
@@ -90,7 +88,7 @@ export function renderCatchUpMessage(message: CatchUpMessage): string | undefine
 
 // Index of the last assistant turn this provider produced. -1 means the
 // provider has never spoken in this session.
-export function findLastOwnAssistantIndex(
+function findLastOwnAssistantIndex(
   messages: readonly CatchUpMessage[],
   providerId: string,
 ): number {
@@ -110,7 +108,7 @@ export function findLastOwnAssistantIndex(
 // Mirrors openclaw's isTranscriptOnlyOpenClawAssistantModel.
 const TRANSCRIPT_ONLY_OPENCLAW_MODELS = new Set(["delivery-mirror", "gateway-injected"]);
 
-export function isTranscriptOnlyOpenClawRow(message: CatchUpMessage): boolean {
+function isTranscriptOnlyOpenClawRow(message: CatchUpMessage): boolean {
   return (
     message.role === "assistant" &&
     normalizeProviderId(message.provider) === "openclaw" &&

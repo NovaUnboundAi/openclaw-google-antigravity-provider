@@ -3,8 +3,8 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { iterProtobufTextFields } from "./session-catalog-protobuf.js";
-import { decodeStepPayload } from "./session-catalog-decoder.js";
+import { iterProtobufTextFields } from "./session-catalog-protobuf.ts";
+import { decodeStepPayload } from "./session-catalog-decoder.ts";
 
 export type AntigravityConversationSummary = {
   readonly conversationId: string;
@@ -27,6 +27,49 @@ export type AntigravityTranscriptItem = {
   readonly timestampMs?: number;
   readonly stepIndex?: number;
 };
+
+// Conversation ids end up in file paths and on agy's command line, so only
+// plain ids are accepted anywhere in the plugin.
+export function isConversationId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}
+
+export function conversationDbPath(dataDir: string, conversationId: string): string {
+  return path.join(dataDir, "conversations", `${conversationId}.db`);
+}
+
+// Case-insensitive substring match over what a user would search by.
+export function matchesSummarySearch(
+  summary: AntigravityConversationSummary,
+  search: string | undefined,
+): boolean {
+  const needle = search?.trim().toLowerCase();
+  if (!needle) return true;
+  return [summary.title, summary.preview, summary.conversationId, ...summary.workspaceUris]
+    .join(" ")
+    .toLowerCase()
+    .includes(needle);
+}
+
+// Moves a conversation's SQLite aside. agy then reports the conversation as
+// missing on the next resume, which OpenClaw treats as an expired session and
+// answers by starting a fresh one. The backup keeps the old state recoverable.
+export async function resetConversation(
+  dataDir: string,
+  conversationId: string,
+  now: () => number = Date.now,
+): Promise<{ reset: false } | { reset: true; backupPath: string }> {
+  if (!isConversationId(conversationId)) throw new Error("invalid conversationId");
+  const dbPath = conversationDbPath(dataDir, conversationId);
+  const backupPath = `${dbPath}.reset-${now()}.bak`;
+  try {
+    await fsp.rename(dbPath, backupPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { reset: false };
+    throw error;
+  }
+  return { reset: true, backupPath };
+}
 
 // Rows agy has never touched for a given field carry Go's zero-value time
 // (`0001-01-01T00:00:00Z`). Its epoch offset is ~-62 trillion ms; the
@@ -152,13 +195,12 @@ export function summaryPrimaryCwd(
 //    "conversationId"?: "<uuid>"}.
 // Older rows omit conversationId; those are matched to the "root" of a
 // workspace and skipped here.
-type HistoryPrompt = {
-  readonly conversationId: string;
-  readonly text: string;
-  readonly timestampMs?: number;
-};
+type HistoryPrompt = { readonly text: string; readonly timestampMs?: number };
 
-async function readHistoryFile(historyPath: string): Promise<HistoryPrompt[]> {
+async function readHistoryPrompts(
+  historyPath: string,
+  conversationId: string,
+): Promise<HistoryPrompt[]> {
   let raw: string;
   try {
     raw = await fsp.readFile(historyPath, "utf8");
@@ -166,36 +208,29 @@ async function readHistoryFile(historyPath: string): Promise<HistoryPrompt[]> {
     return [];
   }
   const out: HistoryPrompt[] = [];
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || !line.startsWith("{")) continue;
-    let record: any;
+  for (const line of raw.split(/\r?\n/)) {
+    // The file holds every conversation's prompts; only parse candidate rows.
+    if (!line.includes(conversationId)) continue;
+    let record: unknown;
     try {
       record = JSON.parse(line);
     } catch {
       continue;
     }
     if (!record || typeof record !== "object") continue;
-    const conversationId =
-      typeof record.conversationId === "string" ? record.conversationId.trim() : "";
-    const display = typeof record.display === "string" ? record.display : "";
-    if (!conversationId || !display) continue;
-    const timestamp =
-      typeof record.timestamp === "number" && Number.isFinite(record.timestamp)
-        ? record.timestamp
-        : undefined;
-    out.push({ conversationId, text: display, ...(timestamp ? { timestampMs: timestamp } : {}) });
+    const row = record as { conversationId?: unknown; display?: unknown; timestamp?: unknown };
+    if (row.conversationId !== conversationId || typeof row.display !== "string" || !row.display) {
+      continue;
+    }
+    out.push({
+      text: row.display,
+      ...(typeof row.timestamp === "number" && Number.isFinite(row.timestamp) && row.timestamp > 0
+        ? { timestampMs: row.timestamp }
+        : {}),
+    });
   }
   return out;
 }
-
-export type StepBlobKind = "step_payload" | "render_info" | "metadata";
-
-export type StepBlobText = {
-  readonly stepIndex: number;
-  readonly kind: StepBlobKind;
-  readonly text: string;
-};
 
 // The schemaless protobuf walker surfaces every text-like field in a
 // step blob — including field tags, tool/hook names, bot ids, UUIDs and
@@ -246,7 +281,7 @@ export function looksLikeTranscriptNoise(text: string): boolean {
   return false;
 }
 
-function walkStepBlob(blob: Uint8Array, kind: StepBlobKind, stepIndex: number): StepBlobText[] {
+function walkStepBlob(blob: Uint8Array): string[] {
   const candidates = new Set<string>();
   for (const text of iterProtobufTextFields(blob, { minLength: 16 })) {
     const cleaned = stripBinaryPrefix(text).trim();
@@ -263,7 +298,7 @@ function walkStepBlob(blob: Uint8Array, kind: StepBlobKind, stepIndex: number): 
     if (kept.some((k) => s.includes(k))) continue;
     kept.push(s);
   }
-  return kept.map((text) => ({ stepIndex, kind, text }));
+  return kept;
 }
 
 // Compact display for a decoded tool call. Codex/claude sidebars render
@@ -286,7 +321,7 @@ function summarizeArgs(raw?: string): string {
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === "object") {
       for (const key of [
-        "CommandLine", "TargetFile", "AbsolutePath", "DirectoryPath",
+        "CommandLine", "TargetFile", "AbsolutePath", "DirectoryPath", "Path",
         "Query", "Url", "url", "path", "file",
       ]) {
         const v = (parsed as Record<string, unknown>)[key];
@@ -301,87 +336,115 @@ function summarizeArgs(raw?: string): string {
   return trimmed.length > 80 ? `${trimmed.slice(0, 77)}...` : trimmed;
 }
 
-// Best-effort transcript reconstruction. Combines the user prompts from
-// history.jsonl with the schemaless protobuf text extraction of the
-// conversation's step BLOBs, ordered by step index. Returned items are
-// suitable for a `SessionsCatalogReadResult.items[]` array.
+const asBlob = (value: unknown): Uint8Array | undefined =>
+  value instanceof Uint8Array ? value : undefined;
+
+// One step's transcript items, oldest first. `loadExtras` fetches the step's
+// other blobs and is only called for step types the decoder does not know.
+function itemsForStep(
+  idx: number,
+  payload: Uint8Array | undefined,
+  loadExtras: () => Array<Uint8Array | undefined>,
+): AntigravityTranscriptItem[] {
+  const decoded = payload ? decodeStepPayload(payload, idx) : undefined;
+  if (!decoded) {
+    // Unknown step type: surface any prose the schemaless walker finds so
+    // exotic step kinds still show something.
+    return [payload, ...loadExtras()]
+      .flatMap((blob) => (blob ? walkStepBlob(blob) : []))
+      .map((text) => ({ kind: "other" as const, text, stepIndex: idx }));
+  }
+  if (decoded.kind === "empty") return [];
+  const base = {
+    stepIndex: idx,
+    ...(decoded.timestampMs !== undefined ? { timestampMs: decoded.timestampMs } : {}),
+  };
+  switch (decoded.kind) {
+    case "userMessage":
+    case "agentMessage":
+      return [{ kind: decoded.kind, text: decoded.text, ...base }];
+    case "toolCall":
+      return [
+        {
+          kind: "toolCall",
+          text: formatToolCallText(decoded.toolName, decoded.args, decoded.summary),
+          ...base,
+        },
+        ...(decoded.output ? [{ kind: "toolResult" as const, text: decoded.output, ...base }] : []),
+      ];
+    case "systemNotice":
+      return [
+        {
+          kind: "other",
+          text: (decoded.summary ? `${decoded.summary}\n\n` : "") + decoded.text,
+          ...base,
+        },
+      ];
+  }
+}
+
+export type AntigravityTranscriptPage = {
+  /** Newest first. */
+  readonly items: AntigravityTranscriptItem[];
+  /** Offset of the next older item, when there is one. */
+  readonly nextOffset?: number;
+};
+
+// Reads one page of a conversation's transcript, newest item first, decoding
+// agy's step protobufs from the conversation's SQLite.
+//
+// The steps are walked from the newest backwards and the walk stops as soon as
+// the page is full, so opening a long conversation decodes one page of steps
+// instead of all of them. The other blob columns are fetched only for steps
+// the decoder does not recognise, and history.jsonl only when the whole
+// conversation was walked without finding a user turn (conversations written
+// by an agy version the decoder predates).
 export async function readAntigravityConversationTranscript(params: {
   readonly dataDir: string;
   readonly conversationId: string;
   readonly limit?: number;
+  readonly offset?: number;
   readonly signal?: AbortSignal;
-}): Promise<AntigravityTranscriptItem[]> {
-  const { dataDir, conversationId, limit, signal } = params;
-  const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
-  const historyPath = path.join(dataDir, "history.jsonl");
-
-  const userPrompts = (await readHistoryFile(historyPath)).filter(
-    (row) => row.conversationId === conversationId,
-  );
-
-  const merged: AntigravityTranscriptItem[] = [];
-  let sawDecodedUser = false;
-  if (fs.existsSync(dbPath)) {
+}): Promise<AntigravityTranscriptPage> {
+  const { dataDir, conversationId, signal } = params;
+  const offset = Math.max(0, params.offset ?? 0);
+  const end = offset + Math.max(1, params.limit ?? Number.POSITIVE_INFINITY);
+  const items: AntigravityTranscriptItem[] = [];
+  let position = 0;
+  let hasMore = false;
+  // Returns false once the page is full and at least one more item exists.
+  const offer = (item: AntigravityTranscriptItem): boolean => {
+    if (position >= end) {
+      hasMore = true;
+      return false;
+    }
+    if (position >= offset) items.push(item);
+    position += 1;
+    return true;
+  };
+  const throwIfAborted = () => {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  };
+
+  let sawUserTurn = false;
+  const dbPath = conversationDbPath(dataDir, conversationId);
+  if (fs.existsSync(dbPath)) {
+    throwIfAborted();
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      const rows = db
-        .prepare(
-          `SELECT idx, step_payload, render_info, metadata
-           FROM steps
-           ORDER BY idx ASC`,
-        )
-        .all() as ReadonlyArray<Record<string, unknown>>;
-      for (const row of rows) {
-        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const extras = db.prepare("SELECT render_info, metadata FROM steps WHERE idx = ?");
+      const steps = db.prepare("SELECT idx, step_payload FROM steps ORDER BY idx DESC");
+      walk: for (const row of steps.iterate() as Iterable<Record<string, unknown>>) {
+        throwIfAborted();
         const idx = typeof row.idx === "number" ? row.idx : 0;
-        const payload = row.step_payload instanceof Uint8Array ? row.step_payload : undefined;
-        const render = row.render_info instanceof Uint8Array ? row.render_info : undefined;
-        const meta = row.metadata instanceof Uint8Array ? row.metadata : undefined;
-
-        // Prefer the structured decoder — it knows agy's cortex_pb field
-        // numbers for user turns, agent turns, tool calls and system
-        // notices, so it emits clean typed items instead of raw strings.
-        const decoded = payload ? decodeStepPayload(payload, idx) : undefined;
-        if (decoded) {
-          const ts =
-            "timestampMs" in decoded && decoded.timestampMs !== undefined
-              ? { timestampMs: decoded.timestampMs }
-              : {};
-          if (decoded.kind === "userMessage") {
-            merged.push({ kind: "userMessage", text: decoded.text, stepIndex: idx, ...ts });
-            sawDecodedUser = true;
-          } else if (decoded.kind === "agentMessage") {
-            merged.push({ kind: "agentMessage", text: decoded.text, stepIndex: idx, ...ts });
-          } else if (decoded.kind === "toolCall") {
-            merged.push({
-              kind: "toolCall",
-              text: formatToolCallText(decoded.toolName, decoded.args, decoded.summary),
-              stepIndex: idx,
-              ...ts,
-            });
-            if (decoded.output) {
-              merged.push({ kind: "toolResult", text: decoded.output, stepIndex: idx, ...ts });
-            }
-          } else if (decoded.kind === "systemNotice") {
-            const prefix = decoded.summary ? `${decoded.summary}\n\n` : "";
-            merged.push({ kind: "other", text: prefix + decoded.text, stepIndex: idx, ...ts });
-          }
-          // decoded.kind === "empty" → consumed but silent; do NOT walk.
-          continue;
-        }
-
-        // Unknown step_type — surface any prose the schemaless walker
-        // finds so exotic step kinds still show *something*.
-        for (const source of [
-          { blob: payload, kind: "step_payload" as const },
-          { blob: render, kind: "render_info" as const },
-          { blob: meta, kind: "metadata" as const },
-        ]) {
-          if (!source.blob) continue;
-          for (const item of walkStepBlob(source.blob, source.kind, idx)) {
-            merged.push({ kind: "other", text: item.text, stepIndex: idx });
-          }
+        const stepItems = itemsForStep(idx, asBlob(row.step_payload), () => {
+          const other = extras.get(idx) as Record<string, unknown> | undefined;
+          return [asBlob(other?.render_info), asBlob(other?.metadata)];
+        });
+        for (let i = stepItems.length - 1; i >= 0; i -= 1) {
+          const item = stepItems[i]!;
+          sawUserTurn ||= item.kind === "userMessage";
+          if (!offer(item)) break walk;
         }
       }
     } finally {
@@ -389,30 +452,13 @@ export async function readAntigravityConversationTranscript(params: {
     }
   }
 
-  // history.jsonl carries the clean user prompt with a timestamp. Only fall
-  // back to it when the structured decoder didn't already yield user turns
-  // (e.g., corrupted db or a conversation from an older agy version).
-  // Prepended in oldest-first order so the transcript still reads
-  // chronologically.
-  if (!sawDecodedUser) {
-    const promptsSorted = userPrompts
-      .slice()
-      .sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
-    const historyItems: AntigravityTranscriptItem[] = promptsSorted.map((p) => ({
-      kind: "userMessage",
-      text: p.text,
-      ...(p.timestampMs !== undefined ? { timestampMs: p.timestampMs } : {}),
-    }));
-    merged.unshift(...historyItems);
+  if (!hasMore && !sawUserTurn) {
+    const prompts = await readHistoryPrompts(path.join(dataDir, "history.jsonl"), conversationId);
+    prompts.sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0));
+    for (const prompt of prompts) {
+      if (!offer({ kind: "userMessage", ...prompt })) break;
+    }
   }
 
-  // openclaw's sidebar displays items[0] at the bottom (its own render
-  // path renders the array top-down, but the scroll frame flips visually
-  // so the last item ends up at the top of the pane). Handing it a
-  // chronological array shows oldest-at-bottom / latest-at-top which
-  // reads inverted; reverse to newest-first so the pane matches the
-  // standard chat convention (oldest at top, latest at bottom). If a
-  // `limit` is set, keep the most-recent N.
-  merged.reverse();
-  return typeof limit === "number" ? merged.slice(0, limit) : merged;
+  return { items, ...(hasMore ? { nextOffset: end } : {}) };
 }

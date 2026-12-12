@@ -2,330 +2,22 @@ import {
   definePluginEntry,
   type OpenClawPluginApi,
   type OpenClawPluginDefinition,
-  type ProviderAuthContext,
-  type ProviderRuntimeModel,
-  type UnifiedModelCatalogEntry,
-  type ProviderPlugin,
-  type UnifiedModelCatalogProviderContext,
 } from "openclaw/plugin-sdk/plugin-entry";
 import {
   buildGoogleAntigravityCliBackend,
-  GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF,
   GOOGLE_ANTIGRAVITY_PROVIDER_ID,
   resolveAntigravityDataDir,
-} from "./backend.js";
+} from "./backend.ts";
+import { buildAntigravityCommand } from "./commands.ts";
+import { buildAntigravityMediaUnderstandingProvider } from "./media-understanding.ts";
 import {
-  clearAntigravityModelsCache,
-  DEFAULT_LIVE_TIMEOUT_MS,
-  deriveModelMetadata,
-  getLiveAntigravityModels,
-  STATIC_MODEL_FALLBACK,
-  type AntigravityModel,
-} from "./models.js";
-import { probeAgy, type AgyProbeResult } from "./probe.js";
-import {
-  buildCrossProviderCatchUp,
-  defaultCatchUpMaxChars,
-} from "./session-continuity.js";
-import { registerAntigravitySessionCatalog } from "./session-catalog.js";
-import { antigravityToolsFactory } from "./tools.js";
-import { buildAntigravityCommand } from "./commands.js";
-import { buildAntigravityMediaUnderstandingProvider } from "./media-understanding.js";
-
-export const GOOGLE_ANTIGRAVITY_AUTH_MARKER = "antigravity-local-session";
-
-// Compile-time list. `staticCatalog` returns this; the live list is fetched
-// on demand via `getLiveAntigravityModels()`.
-export const MODEL_DEFINITIONS: readonly AntigravityModel[] = STATIC_MODEL_FALLBACK;
-
-// True when `modelId` is something agy could actually accept as `--model`.
-// Openclaw's picker enumerates `agents.defaults.models` keys and asks the
-// provider to resolve each one; without this guard the wildcard routing key
-// `google-antigravity-cli/*` gets materialised into a synthetic "*" model
-// row (name `*`, 200K context from the fallback branch of
-// deriveContextWindow). agy would reject `--model *` at spawn time anyway,
-// so filtering here just hides a picker artefact.
-export function isRoutableAgyModelId(modelId: unknown): boolean {
-  if (typeof modelId !== "string") return false;
-  const trimmed = modelId.trim();
-  if (trimmed.length === 0) return false;
-  // Every currently exposed agy model is a lowercase slug. Requiring an
-  // alphanumeric first character also prevents a model value from being
-  // interpreted as another CLI option after `--model`.
-  return /^[a-z0-9][a-z0-9._-]*$/.test(trimmed);
-}
-
-function buildRuntimeModel(providerId: string, modelId: string): ProviderRuntimeModel {
-  const meta = deriveModelMetadata(modelId);
-  return {
-    id: modelId,
-    name: meta.name,
-    provider: providerId,
-    api: "google-generative-ai",
-    baseUrl: "http://antigravity.local",
-    reasoning: meta.reasoning,
-    input: [...meta.input],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: meta.contextWindow,
-    maxTokens: 65_536,
-  };
-}
-
-async function buildAntigravityConfigPatch(
-  providerId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-  existingAllow?: readonly string[],
-): Promise<Record<string, unknown>> {
-  // OpenClaw's `/models` picker (`src/auto-reply/reply/commands-models.ts`,
-  // v2026.8.1) instantiates its auth checker with
-  // `allowPluginSyntheticAuth: false`, which means our plugin-declared
-  // `syntheticAuthRefs` is ignored in that code path. The synthetic-auth
-  // check then falls back to requiring
-  // `providerConfig.models.length > 0`. Without that, `/models` never
-  // surfaces this provider, even though its plugin-registered catalog is
-  // populated. Snapshot the current live catalog (or the static fallback)
-  // into `models.providers.<id>.models[]` so the picker sees it.
-  const live = shouldSkipLiveFetch(process.env)
-    ? null
-    : await getLiveAntigravityModels();
-  const models = live?.models ?? STATIC_MODEL_FALLBACK;
-  const modelRefs = models.map((model) => `${providerId}/${model.id}`);
-  return {
-    models: {
-      providers: {
-        [providerId]: {
-          // Display only: the Control UI ships an Antigravity brand mark.
-          name: "Google Antigravity CLI",
-          icon: { source: "builtin", name: "antigravity" },
-          baseUrl: "http://antigravity.local",
-          api: "google-generative-ai",
-          models: models.map((model) => ({
-            id: model.id,
-            name: model.name,
-            reasoning: model.reasoning,
-            input: [...model.input],
-            contextWindow: model.contextWindow,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          })),
-        },
-      },
-    },
-    agents: {
-      defaults: {
-        models: {
-          // Wildcard mapping routes every Antigravity model ID through the
-          // CLI backend, so new models Google ships without a plugin release
-          // pick up the same routing automatically.
-          [`${providerId}/*`]: { agentRuntime: { id: providerId } },
-        },
-        ...(existingAllow
-          ? {
-              modelPolicy: {
-                allow: [...new Set([...existingAllow, ...modelRefs])],
-              },
-            }
-          : {}),
-      },
-    },
-  };
-}
-
-export function buildAntigravityProviderCatalog(
-  providerId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-  models: readonly AntigravityModel[] = MODEL_DEFINITIONS,
-) {
-  return {
-    baseUrl: "http://antigravity.local",
-    apiKey: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-    api: "google-generative-ai" as const,
-    agentRuntime: { id: providerId },
-    models: models.map((model) => ({
-      id: model.id,
-      name: model.name,
-      reasoning: model.reasoning,
-      input: [...model.input],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: model.contextWindow,
-      maxTokens: 65_536,
-      agentRuntime: { id: providerId },
-    })),
-  };
-}
-
-function shouldSkipLiveFetch(env: NodeJS.ProcessEnv): boolean {
-  // Match bundled plugins (deepinfra, openrouter): keep tests offline so
-  // catalog tests don't shell out to a real `agy` binary.
-  return env.NODE_ENV === "test" || Boolean(env.VITEST);
-}
-
-// The unified catalog powers control-plane surfaces, but OpenClaw's text
-// runtime still discovers models through ProviderPlugin.catalog. Share this
-// hook with the lightweight provider entry so picker refreshes reach agy too.
-export function buildAntigravityRuntimeCatalog(
-  providerId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-): NonNullable<ProviderPlugin["catalog"]> {
-  return {
-    order: "simple",
-    run: async (ctx) => {
-      if (shouldSkipLiveFetch(ctx.env ?? process.env)) return null;
-      // Older supported SDKs omit this optional cancellation field.
-      const context: typeof ctx & { signal?: AbortSignal } = ctx;
-      const live = await getLiveAntigravityModels({ signal: context.signal });
-      // OpenClaw falls back to staticCatalog when no live/cache list exists.
-      return live
-        ? { provider: buildAntigravityProviderCatalog(providerId, live.models) }
-        : null;
-    },
-  };
-}
-
-function toCatalogEntry(
-  providerId: string,
-  model: AntigravityModel,
-  source: UnifiedModelCatalogEntry["source"],
-  timestamps?: { fetchedAt: number; expiresAt: number },
-): UnifiedModelCatalogEntry {
-  return {
-    kind: "text",
-    provider: providerId,
-    model: model.id,
-    label: model.name,
-    source,
-    capabilities: {
-      reasoning: model.reasoning,
-      input: [...model.input],
-      contextWindow: model.contextWindow,
-    },
-    ...(timestamps ?? {}),
-  };
-}
-
-export function buildModelCatalogRows(
-  providerId: string,
-  source: UnifiedModelCatalogEntry["source"] = "static",
-  models: readonly AntigravityModel[] = MODEL_DEFINITIONS,
-): UnifiedModelCatalogEntry[] {
-  return models.map((model) => toCatalogEntry(providerId, model, source));
-}
-
-export type BuildGoogleAntigravityProviderOptions = {
-  probe?: () => AgyProbeResult;
-};
-
-export function buildGoogleAntigravityProvider(
-  providerId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-  options: BuildGoogleAntigravityProviderOptions = {},
-): ProviderPlugin {
-  const runProbe = options.probe ?? probeAgy;
-  return {
-    id: providerId,
-    label: "Google Antigravity CLI",
-    docsPath: "/gateway/cli-backends",
-    envVars: ["ANTIGRAVITY_USER_DATA_DIR"],
-    auth: [
-      {
-        id: "custom",
-        label: "Google Antigravity CLI",
-        hint: "Delegate text inference to a local signed-in agy CLI",
-        kind: "custom",
-        run: async (ctx: ProviderAuthContext) => {
-          await ctx.prompter.note(
-            [
-              "OpenClaw delegates agent turns to the local agy --print harness.",
-              "OpenClaw binds each chat to its own persistent Antigravity conversation and resumes it by id.",
-              "The harness supports process cancellation and Antigravity's native tools.",
-              "Antigravity owns Google authentication and session state.",
-            ].join("\n"),
-            "Google Antigravity CLI",
-          );
-
-          if (
-            !(await ctx.prompter.confirm({
-              message: "Configure the local Antigravity agy runtime?",
-              initialValue: false,
-            }))
-          ) {
-            return { profiles: [] };
-          }
-
-          const result = runProbe();
-          if (!result.ok) {
-            throw new Error(result.reason);
-          }
-
-          const existingAllow = ctx.config.agents?.defaults?.modelPolicy?.allow;
-          return {
-            profiles: [
-              {
-                profileId: `${providerId}:local`,
-                credential: {
-                  type: "api_key",
-                  provider: providerId,
-                  key: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-                },
-              },
-            ],
-            defaultModel: GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF,
-            configPatch: await buildAntigravityConfigPatch(providerId, existingAllow),
-            notes: [
-              "Uses the local signed-in agy runtime. OpenClaw does not import or persist Antigravity OAuth tokens.",
-              "Prompts are passed through agy --print as command-line arguments.",
-              "Persistent Antigravity conversation ids are stored in the normal OpenClaw CLI session binding.",
-            ],
-          };
-        },
-      },
-    ],
-    wizard: {
-      setup: {
-        choiceId: providerId,
-        choiceLabel: "Google Antigravity CLI",
-        choiceHint: "Delegate text inference to a local signed-in agy CLI",
-        groupId: providerId,
-        groupLabel: "Google Antigravity CLI",
-        groupHint: "Local CLI runtime",
-        methodId: "custom",
-      },
-    },
-    resolveSyntheticAuth: () => {
-      if (!runProbe().ok) return null;
-      return {
-        apiKey: GOOGLE_ANTIGRAVITY_AUTH_MARKER,
-        source: "local agy runtime",
-        mode: "api-key",
-      };
-    },
-    catalog: buildAntigravityRuntimeCatalog(providerId),
-    staticCatalog: {
-      order: "simple",
-      run: async () => ({ provider: buildAntigravityProviderCatalog(providerId) }),
-    },
-    resolveDynamicModel: ({ modelId }: { modelId: string }) =>
-      isRoutableAgyModelId(modelId) ? buildRuntimeModel(providerId, modelId) : undefined,
-    // Any well-formed model id is routable — the plugin forwards it verbatim
-    // to `agy --model`. Reject wildcard/globby ids so an openclaw routing key
-    // like `google-antigravity-cli/*` in `agents.defaults.models` cannot be
-    // materialised into a fake "*" model row in the picker.
-    isModernModelRef: ({ modelId }: { modelId: string }) => isRoutableAgyModelId(modelId),
-  };
-}
-
-export async function listGoogleAntigravityCatalog(
-  ctx: UnifiedModelCatalogProviderContext,
-): Promise<readonly UnifiedModelCatalogEntry[] | null> {
-  if (shouldSkipLiveFetch(ctx.env ?? process.env)) return null;
-
-  const live = await getLiveAntigravityModels({
-    timeoutMs: ctx.timeoutMs ?? DEFAULT_LIVE_TIMEOUT_MS,
-    signal: ctx.signal,
-  });
-
-  if (!live) return null;
-
-  const timestamps = { fetchedAt: live.fetchedAt, expiresAt: live.expiresAt };
-  return live.models.map((model) =>
-    toCatalogEntry(GOOGLE_ANTIGRAVITY_PROVIDER_ID, model, live.source, timestamps),
-  );
-}
+  buildGoogleAntigravityProvider,
+  buildModelCatalogRows,
+  listGoogleAntigravityCatalog,
+} from "./provider.ts";
+import { registerAntigravitySessionCatalog } from "./session-catalog.ts";
+import { buildCrossProviderCatchUp, defaultCatchUpMaxChars } from "./session-continuity.ts";
+import { ANTIGRAVITY_TOOL_NAMES, antigravityToolsFactory } from "./tools.ts";
 
 // A resumed agy conversation only contains turns agy itself ran. When a
 // session spends turns on another provider and comes back, openclaw reuses the
@@ -333,10 +25,6 @@ export async function listGoogleAntigravityCatalog(
 // `before_prompt_build` runs on the CLI path with the session transcript, and
 // its `prependContext` is folded into the outgoing prompt, which makes it the
 // place to hand agy the turns it missed.
-//
-// Workspace instructions (AGENTS.md, SOUL.md, …) no longer go through here:
-// the backend now declares a system-prompt transport, so OpenClaw includes
-// them in the system prompt it hands the wrapper on every turn.
 //
 // The hook reads the conversation, so a plugin loaded from a local path needs
 // `plugins.entries.google-antigravity-cli.hooks.allowConversationAccess: true`
@@ -352,8 +40,13 @@ export function registerAntigravityCatchUpHook(
     "before_prompt_build",
     async (event, ctx) => {
       // Only our own turns: another provider's turn needs no agy catch-up.
-      const eventProvider = ctx.modelProviderId?.trim().toLowerCase();
-      if (eventProvider !== providerId) return;
+      if (ctx.modelProviderId?.trim().toLowerCase() !== providerId) return;
+      // A fresh agy conversation that OpenClaw seeds with the transcript
+      // already carries these turns.
+      const continuity = event.continuity;
+      if (continuity && continuity.state !== "resumed" && continuity.history === "included") {
+        return;
+      }
       const catchUp = buildCrossProviderCatchUp({
         messages: event.messages,
         providerId,
@@ -366,147 +59,66 @@ export function registerAntigravityCatchUpHook(
   );
 }
 
-// Wrap each `api.register*` block so one failing registration can't take
-// the rest of the plugin down. This is the same guard codex uses for its
-// conversation-binding hooks — a broken tool factory now degrades to
-// "that specific surface is missing" instead of "the whole provider is
-// offline" (the class of failure the typebox regression exhibited).
-function safeRegister(label: string, fn: () => void): void {
-  try {
-    fn();
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.error(
-      `[google-antigravity-cli] ${label} failed to register: ${
-        (error as Error).message
-      }`,
-    );
-  }
-}
-
 const plugin: OpenClawPluginDefinition = definePluginEntry({
   id: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
   name: "Google Antigravity CLI Provider",
   description: "Persistent agent turns through a local Google Antigravity agy CLI",
   register(api: OpenClawPluginApi) {
-    // Hot-reload on config edits — matches the codex/team-reports pattern.
-    // Every key under our config affects backend behavior (permission mode,
-    // MCP bridge state, resume guard, session-catalog visibility), so
-    // restart on any change under the prefix and let openclaw's reload
-    // machinery re-run register() with the new snapshot.
-    safeRegister("reload", () => {
-      if (typeof (api as { registerReload?: unknown }).registerReload !== "function") return;
-      (api as {
-        registerReload: (opts: { restartPrefixes: string[] }) => void;
-      }).registerReload({
-        restartPrefixes: [`plugins.entries.${GOOGLE_ANTIGRAVITY_PROVIDER_ID}.config`],
-      });
-    });
-    // Auto-enable the plugin when the user has configured a
-    // `google-antigravity-cli` model provider — same UX the google /
-    // openai / xai plugins ship. Declaratively hinted via manifest
-    // `autoEnableWhenConfiguredProviders`; the probe adds a defense-
-    // in-depth check that at least one model row is populated so a
-    // half-written config doesn't flip the plugin on.
-    safeRegister("auto-enable-probe", () => {
-      if (
-        typeof (api as { registerAutoEnableProbe?: unknown }).registerAutoEnableProbe !==
-        "function"
-      )
-        return;
-      (api as {
-        registerAutoEnableProbe: (
-          probe: (input: { config: Record<string, unknown> }) => string | null,
-        ) => void;
-      }).registerAutoEnableProbe(({ config }) => {
-        const providers =
-          ((config?.models as Record<string, unknown> | undefined)?.providers as
-            | Record<string, unknown>
-            | undefined) ?? undefined;
-        const provider = providers?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID] as
-          | { models?: unknown[] }
-          | undefined;
-        if (provider && Array.isArray(provider.models) && provider.models.length > 0) {
-          return `google-antigravity-cli provider configured with ${provider.models.length} model(s)`;
-        }
-        return null;
-      });
-    });
-    safeRegister("provider", () =>
-      api.registerProvider(buildGoogleAntigravityProvider("google-antigravity-cli")),
+    const id = GOOGLE_ANTIGRAVITY_PROVIDER_ID;
+    const dataDir = resolveAntigravityDataDir(process.env, api.pluginConfig?.userDataDir);
+    // One failing registration must not take the rest of the plugin down, and
+    // a host older than a registration API simply goes without that surface.
+    const register = (method: keyof OpenClawPluginApi, run: () => void): void => {
+      if (typeof api[method] !== "function") return;
+      try {
+        run();
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error(`[${id}] ${method} failed: ${(error as Error).message}`);
+      }
+    };
+
+    // Every key under the plugin's config affects a registration, so reload
+    // the plugin when any of them changes.
+    register("registerReload", () =>
+      api.registerReload({ restartPrefixes: [`plugins.entries.${id}.config`] }),
     );
-    safeRegister("cli-backend", () =>
-      api.registerCliBackend(buildGoogleAntigravityCliBackend("google-antigravity-cli")),
+    // Auto-enable when a `google-antigravity-cli` model provider is configured
+    // (also declared in the manifest); requiring a populated model list keeps
+    // a half-written config from switching the plugin on.
+    register("registerAutoEnableProbe", () =>
+      api.registerAutoEnableProbe(({ config }) => {
+        const models = config.models?.providers?.[id]?.models;
+        return Array.isArray(models) && models.length > 0
+          ? `${id} provider configured with ${models.length} model(s)`
+          : null;
+      }),
     );
-    safeRegister("model-catalog", () =>
+    register("registerProvider", () => api.registerProvider(buildGoogleAntigravityProvider(id)));
+    register("registerCliBackend", () =>
+      api.registerCliBackend(buildGoogleAntigravityCliBackend(id)),
+    );
+    register("registerModelCatalogProvider", () =>
       api.registerModelCatalogProvider({
-        provider: "google-antigravity-cli",
+        provider: id,
         kinds: ["text"],
-        staticCatalog: () =>
-          buildModelCatalogRows("google-antigravity-cli", "static", STATIC_MODEL_FALLBACK),
+        staticCatalog: () => buildModelCatalogRows(id),
         liveCatalog: listGoogleAntigravityCatalog,
       }),
     );
-    // Surfaces existing agy conversations (read-only) in the OpenClaw
-    // sidebar. Continues resume via `agy --conversation <id>` through
-    // the CLI backend registered above.
-    safeRegister("session-catalog", () =>
-      registerAntigravitySessionCatalog(api, {
-        dataDir: resolveAntigravityDataDir({
-          ...process.env,
-          ...(typeof api.pluginConfig?.userDataDir === "string"
-            ? { ANTIGRAVITY_USER_DATA_DIR: api.pluginConfig.userDataDir }
-            : {}),
-        }),
-      }),
+    // Existing agy conversations in the sidebar; Continue resumes them with
+    // `agy --conversation <id>` through the CLI backend registered above.
+    register("registerSessionCatalog", () => registerAntigravitySessionCatalog(api, { dataDir }));
+    register("on", () => registerAntigravityCatchUpHook(api));
+    register("registerTool", () =>
+      api.registerTool(antigravityToolsFactory(dataDir), { names: ANTIGRAVITY_TOOL_NAMES }),
     );
-    safeRegister("catch-up-hook", () => registerAntigravityCatchUpHook(api));
-    // Custom transcript tools — any agent can call these to inspect
-    // agy state (`antigravity_conversations_list`, `_read`) or force
-    // a fresh binding (`antigravity_reset_binding`, owner-only).
-    safeRegister("transcript-tools", () => {
-      if (typeof (api as { registerTool?: unknown }).registerTool !== "function") return;
-      (api as {
-        registerTool: (
-          factory: ReturnType<typeof antigravityToolsFactory>,
-          opts?: { names?: string[] },
-        ) => void;
-      }).registerTool(antigravityToolsFactory(), {
-        names: [
-          "antigravity_conversations_list",
-          "antigravity_conversation_read",
-          "antigravity_reset_binding",
-        ],
-      });
-    });
-    // /antigravity slash command — list / status / reset agy conversations
-    // without having to open a terminal.
-    safeRegister("slash-command", () => {
-      if (typeof (api as { registerCommand?: unknown }).registerCommand !== "function") return;
-      (api as {
-        registerCommand: (cmd: ReturnType<typeof buildAntigravityCommand>) => void;
-      }).registerCommand(buildAntigravityCommand());
-    });
-    // Media understanding — front agy's native vision (Gemini / Claude
-    // through agy) as a one-shot describeImage provider so any openclaw
-    // feature that needs image understanding can delegate to us without
-    // routing a whole conversation through the harness.
-    safeRegister("media-understanding", () => {
-      if (
-        typeof (api as { registerMediaUnderstandingProvider?: unknown })
-          .registerMediaUnderstandingProvider !== "function"
-      )
-        return;
-      (api as {
-        registerMediaUnderstandingProvider: (
-          provider: ReturnType<typeof buildAntigravityMediaUnderstandingProvider>,
-        ) => void;
-      }).registerMediaUnderstandingProvider(
-        buildAntigravityMediaUnderstandingProvider(),
-      );
-    });
+    register("registerCommand", () => api.registerCommand(buildAntigravityCommand({ dataDir })));
+    // agy's vision as a one-shot describeImage provider for other features.
+    register("registerMediaUnderstandingProvider", () =>
+      api.registerMediaUnderstandingProvider(buildAntigravityMediaUnderstandingProvider()),
+    );
   },
 });
 
-export { clearAntigravityModelsCache };
 export default plugin;

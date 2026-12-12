@@ -1,37 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { decodeStepPayload } from "./session-catalog-decoder.js";
-
-// Minimal proto wire-format encoders. Enough to synthesize the specific
-// field shapes agy writes into `steps.step_payload` — see
-// docs/AGY_STEP_SCHEMA.md for the field map these tests assert against.
-function varint(n: number): number[] {
-  const out: number[] = [];
-  let v = n;
-  while (v > 0x7f) {
-    out.push((v & 0x7f) | 0x80);
-    v >>>= 7;
-  }
-  out.push(v);
-  return out;
-}
-function tag(field: number, wire: number): number[] {
-  return varint((field << 3) | wire);
-}
-function bytesField(field: number, value: Uint8Array): number[] {
-  return [...tag(field, 2), ...varint(value.length), ...value];
-}
-function stringField(field: number, s: string): number[] {
-  return bytesField(field, new TextEncoder().encode(s));
-}
-function varintField(field: number, n: number): number[] {
-  return [...tag(field, 0), ...varint(n)];
-}
-function msg(field: number, inner: number[]): number[] {
-  return bytesField(field, new Uint8Array(inner));
-}
-function build(inner: number[]): Uint8Array {
-  return new Uint8Array(inner);
-}
+import { decodeStepPayload } from "./session-catalog-decoder.ts";
+import { build, msg, stringField, varintField } from "./testing/agy-store.ts";
 
 describe("decodeStepPayload", () => {
   it("returns undefined for an unknown step_type", () => {
