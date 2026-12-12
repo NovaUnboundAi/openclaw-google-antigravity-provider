@@ -1,4 +1,4 @@
-# Handoff — google-antigravity-cli 0.5.0
+# Handoff — google-antigravity-cli 0.5.1
 
 State: `npm test` (265 cases in 24 files), `npm run typecheck`,
 `npm run build` and `npm audit --omit=dev` all pass against the OpenClaw
@@ -56,7 +56,10 @@ Check these first when a new agy release breaks something.
   `thinking_tokens`, `cache_read_tokens`, `total_tokens` (input + output). In
   the `result` event it is summed over all model calls of the conversation.
 - MCP calls appear as tool `call_mcp_tool` with parameters
-  `{ ServerName, ToolName, Arguments }`.
+  `{ ServerName, ToolName, Arguments }` (`Arguments` is an object). Native
+  tools seen: `run_command { CommandLine }`, `read_file { Path }`,
+  `write_file { Path }`, `edit_file { Path }`. `src/agy-tool-calls.ts` maps
+  them to OpenClaw's names (`mcp__<server>__<tool>`, `Bash`, `Read`, …).
 - Resuming a conversation whose SQLite is missing fails:
   `{"status":"ERROR","error":"conversation \"<id>\" not found"}`, exit 1.
 - `--disable-slash-commands` stops a leading `/word` in `--print` from being
@@ -108,6 +111,11 @@ Check these first when a new agy release breaks something.
   chat whose backend owns compaction is never compacted by OpenClaw.
 - Usage discovery reads `contracts.usageProviders` from the manifest and calls
   `resolveUsageAuth` then `fetchUsageSnapshot`, with a 5 s budget per provider.
+- CLI tool events are rendered from name and arguments: `mcp__openclaw__<tool>`
+  is matched with its loopback request and shown under the tool's name;
+  other names are native tools, with display specs for `bash`/`read`/
+  `write`/`edit` and generic detail keys (`command`, `path`, `url`, `query`, …)
+  for the rest. A native name also runs the `after_tool_call` hook.
 - `before_prompt_build` events carry `continuity: { state, history }`.
 - Session catalog `read` returns items newest first and continues with
   `nextCursor` (base64url of `{"offset":N}`).

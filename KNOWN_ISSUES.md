@@ -22,11 +22,6 @@
   carries no conversation id, so OpenClaw has nothing to bind and every turn
   would start a new agy conversation. This follows from the code and was not
   tested; leave streaming on.
-- **OpenClaw tools show as `call_mcp_tool`.** agy wraps every MCP call in its
-  own `call_mcp_tool` tool, and the plugin passes that name through. Mapping it
-  to OpenClaw's `mcp__openclaw__<tool>` convention would let core correlate
-  the call with its loopback MCP request, which changes delivery bookkeeping;
-  that needs a gateway test first.
 - **Turn totals are not reported.** OpenClaw takes one usage per CLI result and
   reads it as the last model call's (context occupancy), so that is what the
   plugin reports. The tokens of a turn's earlier tool round-trips are not
@@ -37,6 +32,18 @@
   arrives, so the next request is served from the cache.
 - `userDataDir` only changes where the plugin reads agy's data. agy has no
   setting to move its store.
+
+## Fixed in 0.5.1
+
+- **Tool lines showed no call.** agy's tool names and arguments (`call_mcp_tool
+  { ServerName, ToolName, Arguments }`, `run_command { CommandLine }`,
+  `read_file { Path }`, …) were passed through unchanged, so OpenClaw could
+  not say what a call did: with verbose tool output only the result was
+  visible, and OpenClaw's own tools were counted as unknown native tools
+  instead of being matched with their loopback MCP request. They are now
+  reported the way the Claude CLI reports them: `mcp__<server>__<tool>` with
+  the tool's own arguments, `Bash`, `Read`, `Write`, `Edit`, and generic
+  argument keys (`command`, `path`, `url`, `query`) for the rest.
 
 ## Fixed in 0.5.0
 

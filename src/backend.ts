@@ -4,6 +4,7 @@ import fsSync from "node:fs";
 import os from "node:os";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { classifyAgyError, normalizeAgyErrorText } from "./agy-errors.ts";
+import { toOpenClawToolCall } from "./agy-tool-calls.ts";
 import { DEFAULT_PRINT_TIMEOUT, formatGoDuration } from "./config.ts";
 import { EXACT_CAP_ARG, EXACT_CAP_ENV, restrictExecutionArgs, validateExactCap } from "./exact-tools.ts";
 import {
@@ -313,16 +314,12 @@ export function parseGoogleAntigravityJsonlEvent(line: string): ReturnType<Parse
 
     if (step.step_type === "tool") {
       const info = isRecord(step.tool_info) ? step.tool_info : {};
-      const name = nonEmptyString(step.tool_name) ?? nonEmptyString(info.name) ?? "tool";
+      const agyName = nonEmptyString(step.tool_name) ?? nonEmptyString(info.name) ?? "tool";
       // Start and result of one call share the step index.
-      const toolCallId = `call_${typeof step.step_index === "number" ? step.step_index : name}`;
+      const toolCallId = `call_${typeof step.step_index === "number" ? step.step_index : agyName}`;
+      const { name, args } = toOpenClawToolCall(agyName, info.parameters);
       if (step.state === "ACTIVE") {
-        events.push({
-          kind: "toolStart",
-          toolCallId,
-          name,
-          ...(isRecord(info.parameters) ? { args: info.parameters } : {}),
-        });
+        events.push({ kind: "toolStart", toolCallId, name, ...(args ? { args } : {}) });
       } else if (step.state === "DONE" || step.state === "ERROR") {
         events.push({
           kind: "toolResult",

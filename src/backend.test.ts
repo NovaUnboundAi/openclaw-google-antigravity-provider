@@ -240,11 +240,11 @@ describe("stream-json parser", () => {
     const tool = { step_index: 4, step_type: "tool", tool_name: "run_command" };
     expect(
       step({ ...tool, state: "ACTIVE", tool_info: { name: "run_command", parameters: { CommandLine: "echo hi" } } }),
-    ).toEqual({ kind: "toolStart", toolCallId: "call_4", name: "run_command", args: { CommandLine: "echo hi" } });
+    ).toEqual({ kind: "toolStart", toolCallId: "call_4", name: "Bash", args: { command: "echo hi" } });
     expect(step({ ...tool, state: "DONE", tool_info: { output: "hi" } })).toEqual({
       kind: "toolResult",
       toolCallId: "call_4",
-      name: "run_command",
+      name: "Bash",
       isError: false,
       result: "hi",
     });
