@@ -36,6 +36,7 @@ export type TranscriptRole = "user" | "assistant" | "toolResult" | "compactionSu
 export type CatchUpMessage = {
   readonly role?: string;
   readonly provider?: string;
+  readonly model?: string;
   readonly content?: unknown;
   readonly summary?: string;
   readonly timestamp?: number;
@@ -102,6 +103,22 @@ export function findLastOwnAssistantIndex(
   return -1;
 }
 
+// OpenClaw writes transcript-only assistant rows (`provider: "openclaw"`) for
+// bookkeeping: a mirror of every delivered reply (`delivery-mirror`) and
+// gateway-injected notes. They are not model output, and the mirror of agy's
+// own last reply would otherwise be replayed to agy as a turn it missed.
+// Mirrors openclaw's isTranscriptOnlyOpenClawAssistantModel.
+const TRANSCRIPT_ONLY_OPENCLAW_MODELS = new Set(["delivery-mirror", "gateway-injected"]);
+
+export function isTranscriptOnlyOpenClawRow(message: CatchUpMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    normalizeProviderId(message.provider) === "openclaw" &&
+    typeof message.model === "string" &&
+    TRANSCRIPT_ONLY_OPENCLAW_MODELS.has(message.model.trim().toLowerCase())
+  );
+}
+
 export type BuildCatchUpParams = {
   readonly messages: readonly unknown[];
   readonly providerId: string;
@@ -129,7 +146,7 @@ export function buildCrossProviderCatchUp(
   const rendered: string[] = [];
   for (let i = lastOwn + 1; i < messages.length; i += 1) {
     const message = messages[i];
-    if (!message) continue;
+    if (!message || isTranscriptOnlyOpenClawRow(message)) continue;
     // The current turn's user message may already be staged in the transcript;
     // it arrives as the prompt, so replaying it would double it.
     if (message.role === "user" && promptText) {

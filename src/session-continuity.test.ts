@@ -151,3 +151,35 @@ describe("buildCrossProviderCatchUp", () => {
     ).toBeUndefined();
   });
 });
+
+describe("OpenClaw transcript bookkeeping rows", () => {
+  const mirror = (text: string) => ({
+    role: "assistant",
+    provider: "openclaw",
+    model: "delivery-mirror",
+    content: [{ type: "text", text }],
+  });
+
+  it("does not replay the delivery mirror of agy's own reply as a missed turn", () => {
+    // Shape seen on a live gateway: agy answers, OpenClaw mirrors the
+    // delivered reply, then the next user message arrives as the prompt.
+    const messages = [user("hi"), assistant(AGY, "Hello!"), mirror("Hello!"), user("next")];
+    expect(
+      buildCrossProviderCatchUp({ messages, providerId: AGY, currentPrompt: "next" }),
+    ).toBeUndefined();
+  });
+
+  it("still reports real turns from other providers around mirror rows", () => {
+    const messages = [
+      assistant(AGY, "Hello!"),
+      mirror("Hello!"),
+      user("switching models"),
+      assistant("openrouter", "Answer from elsewhere"),
+      { ...mirror("Answer from elsewhere"), model: "gateway-injected" },
+    ];
+    const block = buildCrossProviderCatchUp({ messages, providerId: AGY })!;
+    expect(block).toContain("User: switching models");
+    expect(block).toContain("Assistant: Answer from elsewhere");
+    expect(block.match(/Answer from elsewhere/g)).toHaveLength(1);
+  });
+});
