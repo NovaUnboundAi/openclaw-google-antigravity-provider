@@ -11,6 +11,7 @@ Everything here is **empirical** — derived from inspecting real
 conversations against a running `agy` binary. Field numbers can change
 across releases; treat the schema as a moving target and validate
 against fresh data when adding to `session-catalog-decoder.ts`.
+The field map was last checked against agy 1.5.30 (macOS and Linux).
 
 ## Methodology
 
@@ -18,8 +19,8 @@ We didn't have a `.proto` file. We got here in three passes.
 
 ### 1. Confirm the format and locate the descriptors
 
-`file /Users/christopher/.local/bin/agy` reports a Go-compiled Mach-O
-binary. Go protobuf-generated code embeds each `FileDescriptorProto` as
+`file "$(command -v agy)"` reports a Go-compiled binary (Mach-O on
+macOS, ELF on Linux). Go protobuf-generated code embeds each `FileDescriptorProto` as
 a raw byte slice in `.rodata`. Every descriptor starts with the
 length-prefixed `name` field (`0x0a <len> "<path>.proto"`), so we can
 enumerate them with a byte-level scan:
@@ -27,7 +28,8 @@ enumerate them with a byte-level scan:
 ```bash
 python3 - <<'PY'
 import re
-data = open('/Users/christopher/.local/bin/agy', 'rb').read()
+import shutil
+data = open(shutil.which('agy'), 'rb').read()
 for m in re.finditer(rb'\x0a([\x01-\x7f])(([A-Za-z0-9_./]+)?\.proto)', data):
     L = m.group(1)[0]
     if len(m.group(2)) == L:

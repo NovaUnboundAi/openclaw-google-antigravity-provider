@@ -22,7 +22,9 @@ the agy account has. They can be installed side by side.
 
 - **Persistent conversations.** Each OpenClaw chat is bound to its own agy
   conversation and resumed with `agy --conversation <id>`, which keeps Google's
-  prompt cache warm. `cache_read_tokens` is reported to OpenClaw as `cacheRead`.
+  prompt cache warm. When agy no longer has a conversation, OpenClaw starts a
+  fresh one seeded with the chat's recent history (see
+  [Sessions and recovery](#sessions-and-recovery)).
 - **Your agent, not stock Antigravity.** OpenClaw's full system prompt,
   including the workspace bootstrap files (`AGENTS.md`, `SOUL.md`,
   `IDENTITY.md`, `USER.md`, `MEMORY.md`), reaches agy on every turn as
@@ -40,8 +42,13 @@ the agy account has. They can be installed side by side.
   another provider, the turns agy missed are passed along.
 - **Session catalog.** Past agy conversations appear in OpenClaw's sidebar and
   can be continued or copied into a session on any other model.
+- **Quota in OpenClaw's usage surfaces.** The account's agy quota (from
+  `agy usage`) shows up in `/usage` and status snapshots next to other
+  providers.
 - **Clear errors.** agy failures, print timeouts, and headless permission
-  denials become error results instead of empty replies.
+  denials become error results instead of empty replies, and agy's own failure
+  messages (missing conversation, account not eligible, not signed in, quota)
+  are classified so OpenClaw can retry in a fresh conversation or fail over.
 - **`/antigravity` command** to check quota, list models, and inspect or reset
   agy conversations from any chat.
 
@@ -137,7 +144,7 @@ Changes reload the plugin.
 | `permissionMode` | `"skip"` | How agy may use tools; see below. |
 | `exposeOpenClawTools` | `true` | Give agy OpenClaw's tools through a per-run MCP config. |
 | `maxResumeDbBytes` | `false` | Optional size cap on resumed conversations; see below. |
-| `userDataDir` | `~/.gemini/antigravity-cli` | Where the plugin reads agy's conversation store. agy itself always uses its default location. `ANTIGRAVITY_USER_DATA_DIR` overrides it. |
+| `userDataDir` | `~/.gemini/antigravity-cli` | Where the plugin reads agy's conversation store (session catalog, agent tools, `/antigravity`, resume size cap). agy itself always uses its default location. `ANTIGRAVITY_USER_DATA_DIR` overrides it. |
 | `sessionCatalog.enabled` | `true` | List agy conversations in OpenClaw's sidebar. |
 
 ### Tool permissions
@@ -151,7 +158,7 @@ In headless mode agy cannot ask for permission, so a policy is chosen up front:
 | `settings` | neither | agy follows `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` and denies everything else. |
 
 In `settings` mode a denied tool used to end the turn with an empty reply.
-The plugin now reports which permission was missing, for example
+The plugin reports which permission was missing, for example
 `Antigravity needed permission for Bash (command) …`.
 
 Rule syntax, as agy documents it: `read_file(/some/dir/*)`,
@@ -207,10 +214,37 @@ with `/` is treated as text and not as an agy command or skill.
 When OpenClaw asks for an exact tool cap, the run uses a fresh, private agy
 agent instead: no native tools, a single MCP server limited to the allowed
 OpenClaw tools by a generated `PreToolUse` hook, no conversation resume, and
-no user MCP servers. OpenClaw's system prompt goes into that agent's body.
-The conversation id is removed from the output so the chat is not bound to
-the throwaway conversation. If the cap is requested but does not reach the
-wrapper, the run fails instead of running unrestricted.
+no user MCP servers. Headless agy denies MCP calls it would have to ask about,
+so the run carries a session-only `--settings` rule that allows exactly the
+capped tools on that server (`mcp(<server>/<tool>)`). OpenClaw's system prompt
+goes into that agent's body. The conversation id is removed from the output so
+the chat is not bound to the throwaway conversation, and the wrapper deletes
+that conversation once the run ends. If the cap is requested but does not
+reach the wrapper, the run fails instead of running unrestricted.
+
+## Sessions and recovery
+
+agy refuses to resume a conversation it no longer has
+(`conversation "<id>" not found`): after `/antigravity reset`, after
+`agy conversations clean`, or when the store was moved. The plugin rewords
+that error so OpenClaw recognises an expired session, drops the binding and
+starts a fresh agy conversation. The backend also sets
+`reseedFromRawTranscriptWhenUncompacted`, so a fresh agy conversation in an
+existing chat begins with a bounded tail of the OpenClaw transcript (about
+12,000 characters). That covers the first switch to agy, a binding OpenClaw
+invalidated itself, and the retry after a missing conversation. OpenClaw's
+[history account boundaries](https://docs.openclaw.ai/gateway/cli-backends)
+still apply.
+
+## Token usage
+
+agy's `result` event reports usage summed over every model call of the whole
+conversation so far. OpenClaw reads a CLI result's usage as the last model
+call's, because that is what occupies the context window. The plugin therefore
+reports the last `agent_response` step's usage: `input` (uncached prompt
+tokens), `cacheRead`, `output` (which includes thinking tokens), and a total
+that counts cache reads. Reporting agy's sum made the context meter grow with
+every tool call and every turn.
 
 ## Models and effort
 
@@ -220,7 +254,7 @@ them to `gemini-4-hydrogen` and records which levels exist. At run time:
 
 | Model id | `--effort` |
 | --- | --- |
-| Collapsed Gemini id (`gemini-4-hydrogen`) | Always sent; agy refuses the bare id. Taken from the thinking slider, clamped to the levels agy listed for that family. |
+| Collapsed Gemini id (`gemini-4-hydrogen`) | Always sent, so the thinking slider decides the level (agy 1.5.30 would otherwise pick its own default). Clamped to the levels agy listed for that family. |
 | Effort-baked Gemini id (`gemini-4-hydrogen-high`) | Not sent; the id pins the level. |
 | Claude, GPT-OSS | Never sent; agy rejects it for them. |
 
@@ -257,8 +291,9 @@ turns on another provider, resumes it and sends only the new message. A
 `before_prompt_build` hook fills the gap: every assistant message records its
 provider, so the missed turns are everything after agy's last answer. They are
 sent as a `<turns_you_missed>` block, at most 8,000 characters (4,000 on
-Windows), oldest turns dropped first, tool traffic left out. On the very first
-switch to agy OpenClaw's own history reseed covers it and the hook stays quiet.
+Windows), oldest turns dropped first, tool traffic left out. When OpenClaw
+seeds a fresh agy conversation with the chat's history itself (first switch to
+agy, or a binding it invalidated), the hook stays quiet.
 
 This hook needs `hooks.allowConversationAccess: true` (see Setup).
 
@@ -271,6 +306,10 @@ decoding agy's step protobufs (`src/session-catalog-decoder.ts`, field map in
 (resume via `--conversation`) and Copy to a new session. It is read-only and
 uses Node's built-in `node:sqlite`.
 
+Lists and transcripts are paged with OpenClaw's cursors. A transcript page is
+read from the newest step backwards and stops when the page is full, so
+opening a long conversation costs one page, not the whole history.
+
 ## Tools and `/antigravity`
 
 Owner-only agent tools (agy's store holds every conversation of the local
@@ -279,11 +318,11 @@ user, not just OpenClaw's):
 | Tool | Does |
 | --- | --- |
 | `antigravity_conversations_list` | List agy conversations, newest first, with optional search. |
-| `antigravity_conversation_read` | Read one conversation's transcript. |
-| `antigravity_reset_binding` | Back up a conversation's SQLite so the next turn starts fresh. |
+| `antigravity_conversation_read` | Read one conversation's transcript, newest item first. |
+| `antigravity_reset_binding` | Back up a conversation's SQLite so the next turn starts a fresh agy conversation, seeded from the OpenClaw transcript. |
 
 ```
-/antigravity usage            — remaining quota of the signed-in account
+/antigravity usage            — remaining quota per bucket, with reset time
 /antigravity models           — models this account can use
 /antigravity list [N]         — the N most recent agy conversations
 /antigravity status <id>      — size and step count of a conversation
@@ -323,10 +362,11 @@ npm run build
 npm test
 ```
 
-The `openclaw` dev dependency supplies types and test fixtures only. Its
-bundled npm carries advisories that never reach the gateway, which is why CI
-audits runtime dependencies only. `src/openclaw-cli-backend-shim.d.ts` declares
-CLI-backend types that the SDK stopped publishing after 2026.7.1.
+The `openclaw` dev dependency supplies types only. Its bundled npm carries
+advisories that never reach the gateway, which is why CI audits runtime
+dependencies only. CLI-backend types come from the SDK's
+`OpenClawPluginApi["registerCliBackend"]` signature. `src/testing/` holds
+shared test fixtures and is not part of the build.
 
 See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for open findings and
 [HANDOFF.md](HANDOFF.md) for verification notes.

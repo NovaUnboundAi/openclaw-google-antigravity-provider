@@ -13,13 +13,71 @@
   so only that user's processes can read it, the same boundary as the token in
   OpenClaw's own settings file. agy's model can read it too, but it can already
   call those tools.
-- **Restricted (exact-cap) runs were not re-verified against a live gateway**
-  in the 0.4.0 pass. Their argv, agent file and redaction are covered by unit
-  and subprocess tests.
-- `userDataDir` only changes where the plugin reads agy's data (session
-  catalog, tools, `/antigravity`). agy has no setting to move its store.
-- Transcript reads load the whole `history.jsonl` and every step row
-  synchronously.
+- **Recovery from a missing agy conversation is not verified inside a live
+  gateway.** The reworded error matches OpenClaw's session-expired rule (the
+  regex is pinned in a test) and `reseedFromRawTranscriptWhenUncompacted` is
+  the documented opt-in, but the fresh-session retry itself was only read in
+  OpenClaw's source, not observed.
+- **`stream: false` most likely loses session continuity.** agy's text output
+  carries no conversation id, so OpenClaw has nothing to bind and every turn
+  would start a new agy conversation. This follows from the code and was not
+  tested; leave streaming on.
+- **OpenClaw tools show as `call_mcp_tool`.** agy wraps every MCP call in its
+  own `call_mcp_tool` tool, and the plugin passes that name through. Mapping it
+  to OpenClaw's `mcp__openclaw__<tool>` convention would let core correlate
+  the call with its loopback MCP request, which changes delivery bookkeeping;
+  that needs a gateway test first.
+- **Turn totals are not reported.** OpenClaw takes one usage per CLI result and
+  reads it as the last model call's (context occupancy), so that is what the
+  plugin reports. The tokens of a turn's earlier tool round-trips are not
+  counted anywhere.
+- **`agy usage` is close to OpenClaw's 5 s usage budget.** It took about 3 s
+  on a warm Linux laptop. If a call runs past the budget, that `/usage` shows a
+  timeout for this provider; the answer is still cached for a minute when it
+  arrives, so the next request is served from the cache.
+- `userDataDir` only changes where the plugin reads agy's data. agy has no
+  setting to move its store.
+
+## Fixed in 0.5.0
+
+Found by running the built plugin against agy 1.5.30 and by reading OpenClaw
+2026.12 source:
+
+- **The context meter was inflated.** agy's result usage is the sum over every
+  model call of the whole conversation; it was reported as the last call's.
+  A two-tool turn showed about three times its real context, and the number
+  kept growing with each turn. The last call's usage is reported now.
+- **A missing agy conversation broke the chat for good.** agy 1.5.30 answers
+  `conversation "<id>" not found` instead of starting over, and OpenClaw did
+  not recognise that as an expired session. This is what `/antigravity reset`
+  and `antigravity_reset_binding` ran into: the next turn failed, and so did
+  every one after it.
+- **A fresh agy conversation in an existing chat started without history**
+  (first switch to agy, or after OpenClaw invalidated the binding), because
+  OpenClaw never compacts a chat whose backend owns compaction and the raw
+  transcript reseed is opt-in.
+- **Restricted (exact-cap) runs could not call their tools.** Headless agy
+  auto-denied every MCP call (`denied_actions: mcp`). They now carry a
+  session-only allow rule for exactly the capped tools, and their throwaway
+  conversation is deleted afterwards instead of piling up in agy's store.
+- **Stripping a history block glued its neighbours together.** With sender
+  metadata before the block and text after it, the two ended up on one line.
+- **An `ERROR` result with a partial reply was parsed as a successful answer.**
+  Only the wrapper's stderr check turned it back into an error.
+- **Text deltas of any step type were treated as reply text**, and unverified
+  field names (`reasoning_delta`, `thinking_delta`, `delta`) were read.
+- **One caller's cancellation aborted `agy models` for everyone waiting on
+  it**, and later callers' own cancellation was ignored.
+- **`userDataDir` was ignored by the agent tools and `/antigravity`**, and
+  overrode `ANTIGRAVITY_USER_DATA_DIR` for the session catalog, the opposite of
+  what the documentation said.
+- **Session catalog reads ignored cursors.** Transcripts longer than one page
+  were cut off; lists were capped at 200 rows.
+- Transcript reads loaded the whole `history.jsonl` and decoded every step.
+  A 6,000-step, 16 MB conversation took about 110 ms per page on the event
+  loop; the first page now takes about 2 ms.
+- The plugin still read `agents.defaults.cliBackends`, which OpenClaw retired
+  in 2026.7. Removed, together with a type shim nothing imported.
 
 ## Fixed in 0.4.0
 
