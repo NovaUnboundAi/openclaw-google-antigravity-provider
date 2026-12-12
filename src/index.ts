@@ -93,6 +93,9 @@ async function buildAntigravityConfigPatch(
     models: {
       providers: {
         [providerId]: {
+          // Display only: the Control UI ships an Antigravity brand mark.
+          name: "Google Antigravity CLI",
+          icon: { source: "builtin", name: "antigravity" },
           baseUrl: "http://antigravity.local",
           api: "google-generative-ai",
           models: models.map((model) => ({

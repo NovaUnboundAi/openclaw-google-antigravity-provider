@@ -67,7 +67,9 @@ import {
   type AntigravityConversationSummary,
 } from "./session-catalog-sources.js";
 
-export const ANTIGRAVITY_SESSION_CATALOG_ID = "google-antigravity-cli";
+// The Control UI picks the sidebar's brand mark by catalog id alone, and it
+// ships one named "antigravity". The provider id stays google-antigravity-cli.
+export const ANTIGRAVITY_SESSION_CATALOG_ID = "antigravity";
 export const ANTIGRAVITY_SESSION_HOST_ID = "google-antigravity-cli-local";
 const SESSION_KEY_PREFIX = "harness:google-antigravity-cli:";
 const READ_ITEM_TEXT_CAP = 4_000;

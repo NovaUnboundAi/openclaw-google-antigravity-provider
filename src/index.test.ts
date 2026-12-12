@@ -59,6 +59,10 @@ describe("buildGoogleAntigravityProvider", () => {
         },
       },
     ]);
+    expect(result?.configPatch?.models?.providers?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID]).toMatchObject({
+      name: "Google Antigravity CLI",
+      icon: { source: "builtin", name: "antigravity" },
+    });
     expect(result?.configPatch?.agents?.defaults?.modelPolicy?.allow).toEqual(
       expect.arrayContaining([
         "openai/*",
