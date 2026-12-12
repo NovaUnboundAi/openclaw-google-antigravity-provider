@@ -62,9 +62,7 @@ describe("agy wrapper subprocess boundary", () => {
     const lines = result.stdout.trim().split("\n");
     expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[0]!).step_update.text_delta).toBe("partial answer");
-    const parsed = parseGoogleAntigravityJsonlEvent(lines[1]!, {
-      backendId: "google-antigravity-cli", backend: { command: process.execPath },
-    });
+    const parsed = parseGoogleAntigravityJsonlEvent(lines[1]!);
     expect(parsed).toEqual({ kind: "result", errorText: expect.stringContaining(expected) });
   });
 

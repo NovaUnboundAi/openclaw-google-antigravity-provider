@@ -3,14 +3,15 @@ import { fileURLToPath } from "node:url";
 import fsSync from "node:fs";
 import os from "node:os";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { DEFAULT_PRINT_TIMEOUT, formatGoDuration } from "./config.js";
+import { classifyAgyError, normalizeAgyErrorText } from "./agy-errors.ts";
+import { DEFAULT_PRINT_TIMEOUT, formatGoDuration } from "./config.ts";
 import { EXACT_CAP_ARG, EXACT_CAP_ENV, restrictExecutionArgs, validateExactCap } from "./exact-tools.ts";
 import {
   AGY_EFFORT_LEVELS,
   GEMINI_EFFORT_SUFFIX,
   knownEffortsForModel,
   type AgyEffort,
-} from "./models.js";
+} from "./models.ts";
 import { SYSTEM_PROMPT_FILE_ARG } from "./run-config.ts";
 
 type CliBackendPlugin = Parameters<OpenClawPluginApi["registerCliBackend"]>[0];
@@ -86,11 +87,9 @@ export const GOOGLE_ANTIGRAVITY_MODEL_ALIASES: Record<string, string> = {
   "gpt-oss-120b": "gpt-oss-120b-medium",
 };
 
-export type { AgyEffort } from "./models.js";
-
 // Effort used when a model needs `--effort` but openclaw gave us no usable
 // thinking level: the cheapest level the family offers.
-export const DEFAULT_AGY_EFFORT: AgyEffort = "low";
+const DEFAULT_AGY_EFFORT: AgyEffort = "low";
 
 // OpenClaw's thinking levels map one-to-one onto agy 1.5's effort scale,
 // except `minimal` and `adaptive`, which agy has no equivalent for. The
@@ -116,45 +115,21 @@ export function mapThinkingLevelToAgyEffort(level?: string): AgyEffort | undefin
   }
 }
 
-// Effort-baked model IDs (e.g. `gemini-4-hydrogen-high`) already carry the
-// level via the ID itself; injecting `--effort` on top is redundant.
-export function modelIdHasBakedEffort(modelId: string): boolean {
-  return modelId.startsWith("gemini-") && GEMINI_EFFORT_SUFFIX.test(modelId);
-}
-
-// Only the Gemini families take `--effort`. agy rejects the flag outright for
-// the others:
+// Only collapsed Gemini base ids take `--effort`: effort-baked ids
+// (`gemini-4-hydrogen-high`) pin their level, and agy rejects the flag
+// outright for the other families:
 //   --effort is not supported for model "claude-sonnet-4-6"
-export function modelSupportsEffortFlag(modelId: string): boolean {
-  return modelId.startsWith("gemini-");
-}
-
-// Collapsed Gemini base ids do not exist in agy's own catalog — `agy models`
-// only lists the effort-baked rows — so agy refuses to run them bare. Any
-// Gemini id without a baked suffix therefore *must* carry `--effort`.
 export function modelRequiresEffortFlag(modelId: string): boolean {
-  return modelSupportsEffortFlag(modelId) && !modelIdHasBakedEffort(modelId);
+  return modelId.startsWith("gemini-") && !GEMINI_EFFORT_SUFFIX.test(modelId);
 }
 
-// Families agy is known to publish with a reduced set, for when no live
-// catalog has been fetched yet. The live `agy models` list always wins.
-const FALLBACK_AVAILABLE_EFFORTS: Record<string, readonly AgyEffort[]> = {
-  "gemini-3.1-pro": ["low", "high"],
-};
+// What a family offers before any live `agy models` list has been fetched.
 const DEFAULT_AVAILABLE_EFFORTS: readonly AgyEffort[] = ["low", "medium", "high"];
-
-export function availableEffortsForModel(modelId: string): readonly AgyEffort[] {
-  return (
-    knownEffortsForModel(modelId) ??
-    FALLBACK_AVAILABLE_EFFORTS[modelId] ??
-    DEFAULT_AVAILABLE_EFFORTS
-  );
-}
 
 // Snap a requested effort onto what the family actually supports. Ties break
 // downward, so a request between two offered levels never silently costs more.
 export function clampEffortForModel(modelId: string, effort: AgyEffort): AgyEffort {
-  const available = availableEffortsForModel(modelId);
+  const available = knownEffortsForModel(modelId) ?? DEFAULT_AVAILABLE_EFFORTS;
   if (available.length === 0 || available.includes(effort)) return effort;
   const target = AGY_EFFORT_LEVELS.indexOf(effort);
   let best = available[0]!;
@@ -178,64 +153,65 @@ export function resolveHomeDir(env: NodeJS.ProcessEnv): string {
   return normalizeOptionalString(env.HOME) ?? os.homedir();
 }
 
-export function resolveAntigravityDataDir(env: NodeJS.ProcessEnv): string {
+// Where the plugin reads agy's conversation store. agy itself has no setting
+// to move it; `ANTIGRAVITY_USER_DATA_DIR`, then the plugin's `userDataDir`,
+// only tell the plugin where to look.
+export function resolveAntigravityDataDir(env: NodeJS.ProcessEnv, userDataDir?: unknown): string {
   const homeDir = resolveHomeDir(env);
-  const configured = normalizeOptionalString(env.ANTIGRAVITY_USER_DATA_DIR);
+  const configured =
+    normalizeOptionalString(env.ANTIGRAVITY_USER_DATA_DIR) ??
+    normalizeOptionalString(typeof userDataDir === "string" ? userDataDir : undefined);
   if (!configured) return path.join(homeDir, ".gemini", "antigravity-cli");
   if (configured === "~") return homeDir;
   if (configured.startsWith("~/")) return path.join(homeDir, configured.slice(2));
   return path.resolve(configured);
 }
 
-function resolvePluginConfig(
-  cfg?: Record<string, any>,
-  providerId?: string,
-): Record<string, any> | undefined {
-  return (
-    cfg?.plugins?.entries?.[providerId ?? GOOGLE_ANTIGRAVITY_PROVIDER_ID]?.config ??
-    cfg?.plugins?.entries?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID]?.config
-  );
+type PluginConfig = Record<string, unknown>;
+
+// Everything this plugin reads from OpenClaw's config for a turn lives under
+// `plugins.entries.<id>.config`. (`agents.defaults.cliBackends`, which older
+// versions also consulted, was retired in OpenClaw 2026.7: doctor deletes it
+// and core never reads it.)
+export function readPluginConfig(
+  cfg: unknown,
+  backendId: string = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
+): PluginConfig | undefined {
+  const entries = (cfg as { plugins?: { entries?: Record<string, { config?: unknown }> } } | undefined)
+    ?.plugins?.entries;
+  const config = entries?.[backendId]?.config ?? entries?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID]?.config;
+  return config && typeof config === "object" ? (config as PluginConfig) : undefined;
 }
 
-export type ParsedCliBackendEvent =
-  | { kind: "text"; text: string }
-  | { kind: "thinking"; text: string }
-  | {
-      kind: "toolStart";
-      toolCallId: string;
-      name: string;
-      args?: Record<string, unknown>;
-    }
-  | {
-      kind: "toolResult";
-      toolCallId: string;
-      name?: string;
-      isError?: boolean;
-      result?: unknown;
-    }
-  | {
-      kind: "result";
-      text?: string;
-      sessionId?: string;
-      usage?: {
-        input?: number;
-        output?: number;
-        cacheRead?: number;
-        total?: number;
-      };
-      errorText?: string;
-    }
-  | { kind: "sessionId"; sessionId: string };
+// Streaming (`--output-format stream-json`) is on unless explicitly disabled.
+// It is also what carries the conversation id and per-step usage.
+function streamingEnabled(pluginConfig: PluginConfig | undefined): boolean {
+  return pluginConfig?.stream !== false && pluginConfig?.streaming !== false;
+}
+
+type ParseJsonlEvent = NonNullable<CliBackendPlugin["parseJsonlEvent"]>;
+export type ParsedCliBackendEvent = Exclude<
+  NonNullable<ReturnType<ParseJsonlEvent>>,
+  readonly unknown[]
+>;
+type ParsedUsage = NonNullable<Extract<ParsedCliBackendEvent, { kind: "result" }>["usage"]>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
 
 // `denied_actions: [{ action: "command", display_name: "Bash" }]` → "Bash (command)".
 function describeDeniedActions(value: unknown): string | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   const names = value
     .map((entry) => {
-      if (!entry || typeof entry !== "object") return undefined;
-      const { action, display_name: display } = entry as { action?: unknown; display_name?: unknown };
-      const label = typeof display === "string" && display.trim() ? display.trim() : undefined;
-      const kind = typeof action === "string" && action.trim() ? action.trim() : undefined;
+      if (!isRecord(entry)) return undefined;
+      const label = nonEmptyString(entry.display_name)?.trim();
+      const kind = nonEmptyString(entry.action)?.trim();
       if (label && kind) return `${label} (${kind})`;
       return label ?? kind;
     })
@@ -243,207 +219,186 @@ function describeDeniedActions(value: unknown): string | undefined {
   return names.length > 0 ? [...new Set(names)].join(", ") : undefined;
 }
 
-export function parseGoogleAntigravityJsonlEvent(
-  line: string,
-  _ctx?: { backendId: string; backend: Readonly<CliBackendConfig> },
-): ParsedCliBackendEvent | readonly ParsedCliBackendEvent[] | null {
-  const trimmed = line.trim();
-  if (!trimmed || !trimmed.startsWith("{")) {
-    return null;
-  }
+// agy reports `input_tokens` without cache reads and a `total_tokens` that
+// leaves them out too. OpenClaw's total includes them, so it is recomputed.
+// `thinking_tokens` are already part of `output_tokens`.
+function mapUsage(raw: unknown): ParsedUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const count = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  const input = count(raw.input_tokens);
+  const output = count(raw.output_tokens);
+  const cacheRead = count(raw.cache_read_tokens);
+  const total = (input ?? 0) + (output ?? 0) + (cacheRead ?? 0);
+  // Failures that never reached a model report all zeros.
+  if (total === 0) return undefined;
+  return {
+    ...(input !== undefined ? { input } : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    total,
+  };
+}
 
-  let record: any;
+// The `result` event's usage is the sum over every model call of the turn
+// (one per tool round-trip). OpenClaw reads a CLI result's usage as the last
+// call's, because that is what occupies the context window; handing it the sum
+// inflates the context meter by the number of tool calls. Each finished
+// `agent_response` step carries its own usage, so the latest one per
+// conversation is kept here until its result arrives.
+const lastCallUsage = new Map<string, ParsedUsage>();
+const MAX_TRACKED_CONVERSATIONS = 64;
+
+function rememberLastCallUsage(conversationId: unknown, usage: ParsedUsage): void {
+  const key = typeof conversationId === "string" ? conversationId : "";
+  lastCallUsage.delete(key);
+  lastCallUsage.set(key, usage);
+  // Runs that were killed never send a result; do not let them pile up.
+  if (lastCallUsage.size > MAX_TRACKED_CONVERSATIONS) {
+    lastCallUsage.delete(lastCallUsage.keys().next().value as string);
+  }
+}
+
+function takeLastCallUsage(conversationId: unknown): ParsedUsage | undefined {
+  const key = typeof conversationId === "string" ? conversationId : "";
+  const usage = lastCallUsage.get(key);
+  lastCallUsage.delete(key);
+  return usage;
+}
+
+export function resetJsonlParserState(): void {
+  lastCallUsage.clear();
+}
+
+// Parses one line of `agy --output-format stream-json` (agy 1.5.30):
+//
+//   {"event":"init","conversation_id":…}
+//   {"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE|DONE|ERROR",
+//      "step_type":"user_input|agent_response|tool","text_delta":…,"thought_delta":…,
+//      "tool_name":…,"tool_info":{"parameters":{…},"output":…},"usage":{…}}}
+//   {"event":"result","result":{"status":"SUCCESS|ERROR","response":…,"error":…,
+//      "denied_actions":[…],"usage":{…}}}
+export function parseGoogleAntigravityJsonlEvent(line: string): ReturnType<ParseJsonlEvent> {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let record: unknown;
   try {
     record = JSON.parse(trimmed);
   } catch {
     return null;
   }
-
-  if (!record || typeof record !== "object") {
-    return null;
-  }
+  if (!isRecord(record)) return null;
 
   const events: ParsedCliBackendEvent[] = [];
 
-  // 1. Session initialization
-  if (record.event === "init" && typeof record.conversation_id === "string") {
-    events.push({ kind: "sessionId", sessionId: record.conversation_id });
+  if (record.event === "init") {
+    // A new run: forget usage left over from one that was killed mid-turn.
+    takeLastCallUsage(record.conversation_id);
+    if (typeof record.conversation_id === "string") {
+      events.push({ kind: "sessionId", sessionId: record.conversation_id });
+    }
   }
 
-  // 2. Incremental step updates (thinking, text, and tools)
-  if (record.event === "step_update" && record.step_update) {
+  if (record.event === "step_update" && isRecord(record.step_update)) {
     const step = record.step_update;
+    const thought = nonEmptyString(step.thought_delta);
+    if (thought) events.push({ kind: "thinking", text: thought });
 
-    // Reasoning / thinking deltas
-    const thoughtDelta =
-      step.thought_delta ??
-      step.thinking_delta ??
-      step.reasoning_delta ??
-      (step.step_type === "thinking" ? (step.delta ?? step.text) : undefined);
-    if (typeof thoughtDelta === "string" && thoughtDelta.length > 0) {
-      events.push({ kind: "thinking", text: thoughtDelta });
+    if (step.step_type === "agent_response") {
+      const text = typeof step.text_delta === "string" ? step.text_delta : "";
+      if (text) events.push({ kind: "text", text });
+      const usage = mapUsage(step.usage);
+      if (usage) rememberLastCallUsage(step.conversation_id, usage);
     }
 
-    // Response text deltas
-    const textDelta =
-      step.text_delta ??
-      (step.step_type === "agent_response" ? (step.delta ?? step.text_delta) : undefined);
-    if (typeof textDelta === "string" && textDelta.length > 0) {
-      events.push({ kind: "text", text: textDelta });
-    }
-
-    // Tool execution lifecycle
     if (step.step_type === "tool") {
-      const toolCallId = `call_${step.step_index ?? Date.now()}`;
-      const toolName = step.tool_name ?? step.tool_info?.name ?? "tool";
-
+      const info = isRecord(step.tool_info) ? step.tool_info : {};
+      const name = nonEmptyString(step.tool_name) ?? nonEmptyString(info.name) ?? "tool";
+      // Start and result of one call share the step index.
+      const toolCallId = `call_${typeof step.step_index === "number" ? step.step_index : name}`;
       if (step.state === "ACTIVE") {
         events.push({
           kind: "toolStart",
           toolCallId,
-          name: toolName,
-          args: step.tool_info?.parameters,
+          name,
+          ...(isRecord(info.parameters) ? { args: info.parameters } : {}),
         });
       } else if (step.state === "DONE" || step.state === "ERROR") {
         events.push({
           kind: "toolResult",
           toolCallId,
-          name: toolName,
+          name,
           isError: step.state === "ERROR",
-          result: step.tool_info?.output ?? step.output,
+          // A failed call carries `error: { type, message }` instead of output.
+          result: info.output ?? (isRecord(info.error) ? info.error.message : undefined) ?? step.output,
         });
       }
     }
   }
 
-  // 3. Terminal result or execution failure
-  if (record.event === "result" && record.result) {
+  if (record.event === "result" && isRecord(record.result)) {
     const res = record.result;
-    const usage = res.usage
-      ? {
-          input: typeof res.usage.input_tokens === "number" ? res.usage.input_tokens : undefined,
-          output: typeof res.usage.output_tokens === "number" ? res.usage.output_tokens : undefined,
-          cacheRead:
-            typeof res.usage.cache_read_tokens === "number"
-              ? res.usage.cache_read_tokens
-              : undefined,
-          total: typeof res.usage.total_tokens === "number" ? res.usage.total_tokens : undefined,
-        }
-      : undefined;
+    const usage = takeLastCallUsage(res.conversation_id) ?? mapUsage(res.usage);
+    const sessionId = nonEmptyString(res.conversation_id);
+    const response = typeof res.response === "string" ? res.response : "";
 
     if (res.status === "ERROR" || res.status === "FAILED") {
-      if (typeof res.response === "string" && res.response.trim().length > 0) {
-        events.push({
-          kind: "result",
-          text: res.response,
-          sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
-          usage,
-        });
-      } else {
-        events.push({
-          kind: "result",
-          errorText: res.error || res.message || "Antigravity CLI execution error",
-        });
-      }
+      // Also covers a turn that failed after streaming part of a reply: the
+      // partial text is not an answer.
+      const reason =
+        nonEmptyString(res.error) ?? nonEmptyString(res.message) ?? "Antigravity CLI execution error";
+      events.push({
+        kind: "result",
+        errorText: normalizeAgyErrorText(reason),
+        ...(usage ? { usage } : {}),
+      });
     } else {
-      const response = typeof res.response === "string" ? res.response : "";
-      const denied = describeDeniedActions(res.denied_actions);
-      if (!response.trim() && denied) {
-        // Headless agy cannot ask for a permission; it denies the tool and
-        // ends the turn "successfully" with no reply. Surface why.
-        events.push({
-          kind: "result",
-          errorText:
-            `Antigravity needed permission for ${denied}, which headless mode cannot ask for, so the turn ended without a reply. ` +
-            `Allow it under permissions.allow in ~/.gemini/antigravity-cli/settings.json, or set the plugin's permissionMode to "skip".`,
-          sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
-          usage,
-        });
-      } else {
-        events.push({
-          kind: "result",
-          text: response,
-          sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
-          usage,
-        });
-      }
+      const denied = response.trim() ? undefined : describeDeniedActions(res.denied_actions);
+      events.push({
+        kind: "result",
+        ...(denied
+          ? {
+              // Headless agy cannot ask for a permission; it denies the tool
+              // and ends the turn "successfully" with no reply. Say why.
+              errorText:
+                `Antigravity needed permission for ${denied}, which headless mode cannot ask for, so the turn ended without a reply. ` +
+                `Allow it under permissions.allow in ~/.gemini/antigravity-cli/settings.json, or set the plugin's permissionMode to "skip".`,
+            }
+          : { text: response }),
+        ...(sessionId ? { sessionId } : {}),
+        ...(usage ? { usage } : {}),
+      });
     }
   }
 
   if (events.length === 0) {
+    // A recognised agy event with nothing to report is consumed; anything
+    // else goes to OpenClaw's generic parser.
     return typeof record.event === "string" ? [] : null;
   }
-  if (events.length === 1) return events[0];
-  return events;
+  return events.length === 1 ? events[0]! : events;
 }
 
 export function normalizeGoogleAntigravityBackendConfig(
   config: CliBackendConfig,
   context?: CliBackendNormalizeConfigContext,
 ): CliBackendConfig {
-  const cfg = context?.config as Record<string, any> | undefined;
-  const pluginConfig = resolvePluginConfig(cfg, context?.backendId);
-  const backendConfig =
-    (context?.backendId ? cfg?.agents?.defaults?.cliBackends?.[context.backendId] : undefined) ??
-    cfg?.agents?.defaults?.cliBackends?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID] ??
-    pluginConfig;
-
-  const streamEnabled =
-    backendConfig?.stream === true ||
-    backendConfig?.streaming === true ||
-    backendConfig?.output === "jsonl" ||
-    backendConfig?.outputFormat === "stream-json" ||
-    pluginConfig?.stream === true ||
-    pluginConfig?.streaming === true;
-
-  const streamDisabled =
-    backendConfig?.stream === false ||
-    backendConfig?.streaming === false ||
-    pluginConfig?.stream === false ||
-    pluginConfig?.streaming === false ||
-    backendConfig?.output === "text" ||
-    backendConfig?.outputFormat === "text";
-
-  if (streamDisabled) {
-    return {
-      ...config,
-      output: "text",
-      resumeOutput: "text",
-    };
-  }
-
-  if (streamEnabled) {
-    return {
-      ...config,
-      output: "jsonl",
-      resumeOutput: "jsonl",
-    };
-  }
-
-  return config;
+  if (streamingEnabled(readPluginConfig(context?.config, context?.backendId))) return config;
+  return { ...config, output: "text", resumeOutput: "text" };
 }
 
 // Optional size cap on resumed conversations. agy 1.0.x replayed a
 // conversation's whole history on resume, so a chat with heavy background work
 // could overflow the context window; this cap was the workaround. agy 1.5
 // compacts its own context, and a brand-new conversation already weighs about
-// 0.5 MB on disk, so the cap is now off unless configured. When it fires the
-// agy-side history is lost: only turns that ran on *other* providers are
-// re-sent by the catch-up hook.
+// 0.5 MB on disk, so the cap is off unless configured. When it fires, agy
+// starts a new conversation without its earlier history.
 export const DEFAULT_MAX_RESUME_DB_BYTES = 2_000_000;
 
-export function resumeGuardEnabled(
-  pluginConfig: Record<string, any> | undefined,
-  backendConfig: Record<string, any> | undefined,
-): { enabled: boolean; limitBytes: number } {
-  const raw =
-    backendConfig?.maxResumeDbBytes ??
-    pluginConfig?.maxResumeDbBytes;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-    return { enabled: true, limitBytes: raw };
-  }
-  if (raw === true) return { enabled: true, limitBytes: DEFAULT_MAX_RESUME_DB_BYTES };
-  return { enabled: false, limitBytes: 0 };
+function resumeLimitBytes(pluginConfig: PluginConfig | undefined): number | undefined {
+  const raw = pluginConfig?.maxResumeDbBytes;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  return raw === true ? DEFAULT_MAX_RESUME_DB_BYTES : undefined;
 }
 
 // If `--conversation <id>` is in `args` and its SQLite on disk is over
@@ -456,17 +411,14 @@ export function dropOversizedResume(
   limitBytes: number,
 ): { args: string[]; dropped?: { conversationId: string; bytes: number } } {
   const flagIdx = args.indexOf("--conversation");
-  if (flagIdx < 0 || flagIdx + 1 >= args.length) return { args: [...args] };
-  const conversationId = args[flagIdx + 1]!;
+  const conversationId = flagIdx < 0 ? undefined : args[flagIdx + 1];
   if (!conversationId || conversationId.startsWith("{")) return { args: [...args] };
-  const dbPath = path.join(dataDir, "conversations", `${conversationId}.db`);
   let bytes = 0;
   try {
-    bytes = fsSync.statSync(dbPath).size;
+    bytes = fsSync.statSync(path.join(dataDir, "conversations", `${conversationId}.db`)).size;
   } catch {
-    // Missing db: let agy handle it (it'll recreate). Don't strip — the
-    // caller may have deliberately named a conversation that will be
-    // created on this run.
+    // No such conversation: agy reports that itself, and OpenClaw then starts
+    // a fresh session with the chat's history.
     return { args: [...args] };
   }
   if (bytes <= limitBytes) return { args: [...args] };
@@ -474,92 +426,85 @@ export function dropOversizedResume(
   return { args: next, dropped: { conversationId, bytes } };
 }
 
+function setFlagValue(args: string[], flag: string, value: string): void {
+  const index = args.indexOf(flag);
+  if (index !== -1 && index + 1 < args.length) args[index + 1] = value;
+  else args.push(flag, value);
+}
+
+function configuredTimeout(
+  cfg: unknown,
+  pluginConfig: PluginConfig | undefined,
+  providerId: string,
+  modelId: string,
+): number | string | undefined {
+  const defaults = (cfg as { agents?: { defaults?: Record<string, unknown> } } | undefined)?.agents
+    ?.defaults;
+  const models = isRecord(defaults?.models) ? defaults.models : {};
+  const modelTimeout = (key: string) => {
+    const entry = models[key];
+    const params = isRecord(entry) && isRecord(entry.params) ? entry.params : undefined;
+    return params?.timeoutSeconds;
+  };
+  const value =
+    pluginConfig?.printTimeout ??
+    modelTimeout(`${providerId}/${modelId}`) ??
+    modelTimeout(modelId) ??
+    modelTimeout(`${providerId}/*`) ??
+    defaults?.timeoutSeconds;
+  return typeof value === "number" || typeof value === "string" ? value : undefined;
+}
+
 export function resolveGoogleAntigravityExecutionArgs(
   context: CliBackendResolveExecutionArgsContext,
   options: { dataDir?: string; env?: NodeJS.ProcessEnv } = {},
 ): string[] {
-  const cfg = context.config as Record<string, any> | undefined;
   const providerId = context.provider || GOOGLE_ANTIGRAVITY_PROVIDER_ID;
-  const pluginConfig = resolvePluginConfig(cfg, providerId);
-  const backendConfig =
-    cfg?.agents?.defaults?.cliBackends?.[providerId] ??
-    cfg?.agents?.defaults?.cliBackends?.[GOOGLE_ANTIGRAVITY_PROVIDER_ID] ??
-    pluginConfig;
+  const pluginConfig = readPluginConfig(context.config, providerId);
+  const rawModelId = context.modelId?.trim() ?? "";
+  const modelId = rawModelId.slice(rawModelId.lastIndexOf("/") + 1);
 
-  const configuredTimeout =
-    backendConfig?.printTimeout ??
-    pluginConfig?.printTimeout ??
-    cfg?.agents?.defaults?.models?.[context.modelId]?.params?.timeoutSeconds ??
-    cfg?.agents?.defaults?.models?.[`${providerId}/*`]?.params?.timeoutSeconds ??
-    cfg?.agents?.defaults?.models?.[`${GOOGLE_ANTIGRAVITY_PROVIDER_ID}/*`]?.params?.timeoutSeconds ??
-    cfg?.agents?.defaults?.timeoutSeconds;
+  let args = applyPermissionMode(context.baseArgs, resolvePermissionMode(pluginConfig?.permissionMode));
 
-  const timeoutStr = formatGoDuration(configuredTimeout, DEFAULT_PRINT_TIMEOUT);
-  let args = applyPermissionMode(
-    context.baseArgs,
-    resolvePermissionMode(
-      backendConfig?.permissionMode ?? pluginConfig?.permissionMode,
-    ),
-  );
-
-  const guard = resumeGuardEnabled(pluginConfig, backendConfig);
-  if (guard.enabled) {
-    const dataDir = options.dataDir ?? resolveAntigravityDataDir(options.env ?? process.env);
-    const guarded = dropOversizedResume(args, dataDir, guard.limitBytes);
+  const limitBytes = resumeLimitBytes(pluginConfig);
+  if (limitBytes !== undefined) {
+    const dataDir =
+      options.dataDir ??
+      resolveAntigravityDataDir(options.env ?? process.env, pluginConfig?.userDataDir);
+    const guarded = dropOversizedResume(args, dataDir, limitBytes);
     args = guarded.args;
     if (guarded.dropped) {
       // eslint-disable-next-line no-console
       console.warn(
         `[google-antigravity-cli] dropping --conversation ${guarded.dropped.conversationId} ` +
-          `(${(guarded.dropped.bytes / 1_000_000).toFixed(1)}MB > ${(guard.limitBytes / 1_000_000).toFixed(1)}MB cap); ` +
+          `(${(guarded.dropped.bytes / 1_000_000).toFixed(1)}MB > ${(limitBytes / 1_000_000).toFixed(1)}MB cap); ` +
           `agy starts a fresh conversation; its earlier history is not carried over.`,
       );
     }
   }
-  const timeoutIndex = args.indexOf("--print-timeout");
 
-  if (timeoutIndex !== -1 && timeoutIndex + 1 < args.length) {
-    args[timeoutIndex + 1] = timeoutStr;
-  } else {
-    args.push("--print-timeout", timeoutStr);
-  }
+  setFlagValue(
+    args,
+    "--print-timeout",
+    formatGoDuration(
+      configuredTimeout(context.config, pluginConfig, providerId, modelId),
+      DEFAULT_PRINT_TIMEOUT,
+    ),
+  );
 
-  // Streaming/JSONL mode is enabled by default to capture conversation IDs and live deltas
-  const streamDisabled =
-    backendConfig?.stream === false ||
-    backendConfig?.streaming === false ||
-    pluginConfig?.stream === false ||
-    pluginConfig?.streaming === false ||
-    backendConfig?.output === "text" ||
-    backendConfig?.outputFormat === "text";
-
-  if (streamDisabled) {
+  if (!streamingEnabled(pluginConfig)) {
     const outputIndex = args.indexOf("--output-format");
-    if (outputIndex !== -1) {
-      args.splice(outputIndex, outputIndex + 1 < args.length ? 2 : 1);
-    }
+    if (outputIndex !== -1) args.splice(outputIndex, outputIndex + 1 < args.length ? 2 : 1);
   } else if (!args.includes("--output-format")) {
     args.push("--output-format", "stream-json");
   }
 
-  // Wire openclaw's thinking-level slider into agy's `--effort` flag. Only
-  // collapsed Gemini base ids take the flag, and for them it is mandatory —
-  // agy refuses to run them without it. Every other family either rejects
-  // `--effort` outright (Claude) or bakes its level into the id (GPT-OSS,
-  // effort-suffixed Gemini rows), so they get nothing injected.
-  const rawModelId = context.modelId?.trim() ?? "";
-  const modelIdWithoutProvider = rawModelId.includes("/")
-    ? rawModelId.slice(rawModelId.lastIndexOf("/") + 1)
-    : rawModelId;
-  if (
-    modelRequiresEffortFlag(modelIdWithoutProvider) &&
-    !args.includes("--effort")
-  ) {
-    // The slider being off or unset resolves to DEFAULT_AGY_EFFORT rather
-    // than omitting the flag, which would make agy reject the run.
-    const requested =
-      mapThinkingLevelToAgyEffort(context.thinkingLevel) ?? DEFAULT_AGY_EFFORT;
-    args.push("--effort", clampEffortForModel(modelIdWithoutProvider, requested));
+  // The thinking slider drives `--effort` for collapsed Gemini ids. An unset
+  // or unknown level becomes the cheapest one, so the model always runs at a
+  // level the user can predict.
+  if (modelRequiresEffortFlag(modelId) && !args.includes("--effort")) {
+    const requested = mapThinkingLevelToAgyEffort(context.thinkingLevel) ?? DEFAULT_AGY_EFFORT;
+    args.push("--effort", clampEffortForModel(modelId, requested));
   }
 
   // agy expands a leading `/word` in print mode as one of its own slash
@@ -573,9 +518,7 @@ export function resolveGoogleAntigravityExecutionArgs(
     // agent/workspace/tool-selection flags remain rejected by the helper.
     const wrapper = resolveAgyWrapperInvocation();
     if (!wrapper.wrapperPath) {
-      throw new Error(
-        "Antigravity exact tool caps require the scoped CLI wrapper",
-      );
+      throw new Error("Antigravity exact tool caps require the scoped CLI wrapper");
     }
     // The marker tells the wrapper a cap was requested, so a cap that does not
     // arrive through the environment fails the run instead of running it
@@ -585,17 +528,9 @@ export function resolveGoogleAntigravityExecutionArgs(
   return args;
 }
 
-// Publishing into agy's HOME-level MCP config is a shared-file side effect, so
-// it can be turned off without disabling the rest of the backend.
-export function exposeOpenClawTools(
-  cfg: Record<string, any> | undefined,
-  providerId?: string,
-): boolean {
-  const backendConfig =
-    cfg?.agents?.defaults?.cliBackends?.[providerId ?? GOOGLE_ANTIGRAVITY_PROVIDER_ID];
-  const pluginConfig = resolvePluginConfig(cfg, providerId);
-  const value = backendConfig?.exposeOpenClawTools ?? pluginConfig?.exposeOpenClawTools;
-  return value !== false;
+// Whether the wrapper hands OpenClaw's loopback MCP server to agy for a run.
+export function exposeOpenClawTools(cfg: unknown, providerId?: string): boolean {
+  return readPluginConfig(cfg, providerId)?.exposeOpenClawTools !== false;
 }
 
 // Resolves the strip-wrapper's on-disk path. The wrapper lives next to this
@@ -613,113 +548,70 @@ function resolveAgyWrapperInvocation(): { command: string; wrapperPath: string |
       ? { command: process.execPath, wrapperPath: wrapper }
       : { command: "agy", wrapperPath: null };
   } catch {
-    // If we can't resolve the wrapper (unlikely — the module has to load
-    // from somewhere), fall back to spawning raw agy. That drops the
-    // context-strip optimisation but preserves core functionality.
+    // Without the wrapper raw agy still runs turns, minus OpenClaw's tools,
+    // system prompt and history stripping.
     return { command: "agy", wrapperPath: null };
   }
 }
-
-type ExactCapWrapperConfigSnapshot = {
-  command: string;
-  args: readonly string[];
-  resumeArgs: readonly string[];
-};
 
 function sameStringArray(left: unknown, right: readonly string[]): boolean {
   return (
     Array.isArray(left) &&
     left.length === right.length &&
-    left.every((value, index) => typeof value === "string" && value === right[index])
+    left.every((value, index) => value === right[index])
   );
 }
 
-const EXACT_CAP_CONTINUATION_CONFIG_KEYS = [
-  "sessionArgs",
-  "forkArg",
-  "resumeAtArg",
-] as const;
+type WrapperArgv = { command: string; args: readonly string[]; resumeArgs: readonly string[] };
 
-function assertNoExactCapContinuationOverrides(
-  value: Record<string, unknown>,
-): void {
-  for (const key of EXACT_CAP_CONTINUATION_CONFIG_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(value, key) && value[key] !== undefined) {
-      throw new Error(
-        `Antigravity exact tool caps reject CLI ${key} override`,
-      );
+// The exact-cap acknowledgement is meaningful only when the command core will
+// launch is still our wrapper with the argv this plugin registered. A raw-agy
+// fallback, or a config object changed after registration, would receive the
+// positive acknowledgement but run with agy's ambient native tools.
+function assertExactCapWrapper(config: CliBackendConfig, registered: WrapperArgv): void {
+  const live = config as Record<string, unknown>;
+  for (const key of ["sessionArgs", "forkArg", "resumeAtArg"]) {
+    if (live[key] !== undefined) {
+      throw new Error(`Antigravity exact tool caps reject CLI ${key} override`);
     }
   }
-}
-
-function assertExactCapBackendConfig(params: {
-  backend: CliBackendPlugin;
-  backendId: string;
-  config: unknown;
-  wrapper: { command: string; wrapperPath: string | null };
-  snapshot: ExactCapWrapperConfigSnapshot | undefined;
-}): void {
-  const { backend, backendId, config, wrapper, snapshot } = params;
-  const backendConfig = backend.config as {
-    command?: unknown;
-    args?: unknown;
-    resumeArgs?: unknown;
-    sessionArgs?: unknown;
-    forkArg?: unknown;
-    resumeAtArg?: unknown;
-  };
-
-  assertNoExactCapContinuationOverrides(backendConfig);
-
+  const wrapper = resolveAgyWrapperInvocation();
   if (
-    !snapshot ||
     !wrapper.wrapperPath ||
     wrapper.command !== process.execPath ||
-    snapshot.command !== wrapper.command ||
-    snapshot.args[0] !== wrapper.wrapperPath ||
-    snapshot.resumeArgs[0] !== wrapper.wrapperPath ||
-    backendConfig.command !== snapshot.command ||
-    !sameStringArray(backendConfig.args, snapshot.args) ||
-    !sameStringArray(backendConfig.resumeArgs, snapshot.resumeArgs)
+    registered.command !== wrapper.command ||
+    registered.args[0] !== wrapper.wrapperPath ||
+    registered.resumeArgs[0] !== wrapper.wrapperPath ||
+    live.command !== registered.command ||
+    !sameStringArray(live.args, registered.args) ||
+    !sameStringArray(live.resumeArgs, registered.resumeArgs)
   ) {
     throw new Error("Antigravity exact tool caps require the scoped CLI wrapper");
-  }
-
-  const root = config as {
-    agents?: { defaults?: { cliBackends?: unknown } };
-  } | undefined;
-  const entries = root?.agents?.defaults?.cliBackends;
-  if (entries === undefined) return;
-  if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
-    throw new Error("Antigravity exact tool caps reject invalid CLI backend configuration");
-  }
-
-  const table = entries as Record<string, unknown>;
-  const selected = table[backendId] ?? table[GOOGLE_ANTIGRAVITY_PROVIDER_ID];
-  if (selected === undefined) return;
-  if (!selected || typeof selected !== "object" || Array.isArray(selected)) {
-    throw new Error("Antigravity exact tool caps reject invalid CLI backend configuration");
-  }
-
-  const override = selected as Record<string, unknown>;
-  assertNoExactCapContinuationOverrides(override);
-  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(override, key);
-  if (hasOwn("command") && override.command !== snapshot.command) {
-    throw new Error("Antigravity exact tool caps reject a CLI command override");
-  }
-  if (hasOwn("args") && !sameStringArray(override.args, snapshot.args)) {
-    throw new Error("Antigravity exact tool caps reject a CLI args override");
-  }
-  if (hasOwn("resumeArgs") && !sameStringArray(override.resumeArgs, snapshot.resumeArgs)) {
-    throw new Error("Antigravity exact tool caps reject CLI resume args override");
   }
 }
 
 export function buildGoogleAntigravityCliBackend(
   backendId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-  _env: NodeJS.ProcessEnv = process.env,
 ): CliBackendPlugin {
-  let exactCapWrapperConfigSnapshot: ExactCapWrapperConfigSnapshot | undefined;
+  // OpenClaw runs `node <wrapper>` instead of raw agy; see
+  // src/agy-strip-wrapper.ts for what the wrapper does to each turn.
+  const wrap = resolveAgyWrapperInvocation();
+  const commonArgs = [
+    "--print",
+    "{prompt}",
+    "--print-timeout",
+    DEFAULT_PRINT_TIMEOUT,
+    "--output-format",
+    "stream-json",
+    "--disable-slash-commands",
+    SKIP_PERMISSIONS_FLAG,
+  ];
+  const wrapperPrefix = wrap.wrapperPath ? [wrap.wrapperPath] : [];
+  const registered: WrapperArgv = {
+    command: wrap.command,
+    args: [...wrapperPrefix, ...commonArgs],
+    resumeArgs: [...wrapperPrefix, "--conversation", "{sessionId}", ...commonArgs],
+  };
 
   const backend: CliBackendPlugin = {
     id: backendId,
@@ -727,48 +619,37 @@ export function buildGoogleAntigravityCliBackend(
     liveTest: { defaultModelRef: `${backendId}/${GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID}` },
     nativeToolMode: "selectable",
     toolAvailabilityEnforcement: "prepare-execution",
+    // agy 1.5 compacts its own context and has no compaction command, so
+    // there is no `manualCompaction`: OpenClaw's `/compact` reports that it is
+    // unsupported instead of pretending. The bundled google-gemini-cli backend
+    // takes the same shape.
     ownsNativeCompaction: true,
     // Ask openclaw to stand up its loopback MCP server and materialise a
     // config for this run. `gemini-system-settings` is the right mode of the
     // three available: it injects no CLI args (agy would reject claude's
     // `--mcp-config`/`--strict-mcp-config`), delivers the path through
-    // GEMINI_CLI_SYSTEM_SETTINGS_PATH in the child env where prepareExecution
-    // can read it, and resolves `${OPENCLAW_MCP_TOKEN}` to a literal before
+    // GEMINI_CLI_SYSTEM_SETTINGS_PATH in the child env where the wrapper
+    // reads it, and resolves `${OPENCLAW_MCP_TOKEN}` to a literal before
     // writing, which agy needs because it performs no placeholder expansion.
     bundleMcp: true,
     bundleMcpMode: "gemini-system-settings",
     normalizeConfig: normalizeGoogleAntigravityBackendConfig,
     resolveExecutionArgs: resolveGoogleAntigravityExecutionArgs,
+    parseJsonlEvent: parseGoogleAntigravityJsonlEvent,
+    classifyErrorCode: (message) => classifyAgyError(message)?.code,
     prepareExecution: async (ctx) => {
-      const cap = ctx.toolAvailability === undefined ? undefined : validateExactCap(ctx.toolAvailability);
+      const cap =
+        ctx.toolAvailability === undefined ? undefined : validateExactCap(ctx.toolAvailability);
+      if (cap) assertExactCapWrapper(backend.config, registered);
 
-      if (cap) {
-        // The exact-cap acknowledgement is meaningful only when the command
-        // that core will launch is our wrapper with the matching wrapper
-        // prefix. A raw-agy fallback would otherwise receive the positive
-        // acknowledgement but run with its ambient native tools.
-        assertExactCapBackendConfig({
-          backend,
-          backendId,
-          config: ctx.config,
-          wrapper: resolveAgyWrapperInvocation(),
-          snapshot: exactCapWrapperConfigSnapshot,
-        });
-      }
-
-      // The wrapper (src/agy-strip-wrapper.ts) builds the per-run MCP config,
-      // because openclaw's MCP capture attempt runs after this hook returns
-      // and rewrites GEMINI_CLI_SYSTEM_SETTINGS_PATH with the bound capture
-      // key. This hook only tells it whether to.
-      const exposeTools = exposeOpenClawTools(
-        ctx.config as Record<string, any> | undefined,
-        backendId,
-      );
-
+      // The wrapper builds the per-run MCP config, because openclaw's MCP
+      // capture attempt runs after this hook returns and rewrites
+      // GEMINI_CLI_SYSTEM_SETTINGS_PATH with the bound capture key. This hook
+      // only tells it whether to.
       return {
-        ...(cap ? { toolAvailabilityEnforced: true } : {}),
+        ...(cap ? { toolAvailabilityEnforced: true as const } : {}),
         env: {
-          OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: String(exposeTools),
+          OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: String(exposeOpenClawTools(ctx.config, backendId)),
           ...(cap ? { [EXACT_CAP_ENV]: JSON.stringify(cap) } : {}),
         },
         clearEnv: [
@@ -781,47 +662,17 @@ export function buildGoogleAntigravityCliBackend(
         ],
       };
     },
-    config: (() => {
-      // Point openclaw at `node <wrapper>` instead of raw agy so the
-      // openclaw:ctx channel-context blocks openclaw prepends to every turn
-      // are removed before agy sees the prompt. agy has its own conversation
-      // SQLite (`--conversation <id>`) so re-sending the channel context
-      // every turn is duplicate history — see src/prompt-strip.ts.
-      const wrap = resolveAgyWrapperInvocation();
-      const wrapperPrefix = wrap.wrapperPath ? [wrap.wrapperPath] : [];
-      return {
-      command: wrap.command,
-      args: [
-        ...wrapperPrefix,
-        "--print",
-        "{prompt}",
-        "--print-timeout",
-        DEFAULT_PRINT_TIMEOUT,
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-        "--dangerously-skip-permissions",
-      ],
-      resumeArgs: [
-        ...wrapperPrefix,
-        "--conversation",
-        "{sessionId}",
-        "--print",
-        "{prompt}",
-        "--print-timeout",
-        DEFAULT_PRINT_TIMEOUT,
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-        "--dangerously-skip-permissions",
-      ],
+    config: {
+      command: registered.command,
+      args: [...registered.args],
+      resumeArgs: [...registered.resumeArgs],
       output: "jsonl",
       input: "arg",
       // agy exposes no image flag and its stream-json input rejects non-text
       // content blocks, so openclaw stages images and appends their paths to
       // the prompt (the `imageArg`-unset path in its CLI runner). Staging into
       // the workspace keeps them inside the directory agy is allowed to open
-      // with `view_file`; the "temp" scope would land outside it.
+      // with its file tool; the "temp" scope would land outside it.
       imagePathScope: "workspace",
       modelArg: "--model",
       modelAliases: GOOGLE_ANTIGRAVITY_MODEL_ALIASES,
@@ -834,42 +685,14 @@ export function buildGoogleAntigravityCliBackend(
       systemPromptWhen: "always",
       sessionMode: "existing",
       serialize: true,
-      };
-    })(),
+      // agy keeps OpenClaw from ever compacting this chat, so without this
+      // opt-in a fresh agy conversation in an existing chat (first switch to
+      // agy, a binding OpenClaw invalidated, a conversation agy no longer has)
+      // would start with no history at all. With it OpenClaw seeds the new
+      // conversation with a bounded tail of the transcript, and can retry a
+      // turn in a fresh conversation when agy reports the old one missing.
+      reseedFromRawTranscriptWhenUncompacted: true,
+    },
   };
-
-  // Keep an immutable copy of the wrapper-owned argv contract. The live
-  // backend config can be normalized or replaced by core before preparation;
-  // exact-cap validation must compare against this plugin-owned baseline.
-  const configured = backend.config as {
-    command?: unknown;
-    args?: unknown;
-    resumeArgs?: unknown;
-  };
-  if (
-    typeof configured.command === "string" &&
-    Array.isArray(configured.args) &&
-    Array.isArray(configured.resumeArgs) &&
-    configured.args.every((value): value is string => typeof value === "string") &&
-    configured.resumeArgs.every((value): value is string => typeof value === "string")
-  ) {
-    exactCapWrapperConfigSnapshot = {
-      command: configured.command,
-      args: [...configured.args],
-      resumeArgs: [...configured.resumeArgs],
-    };
-  }
-
-  (backend as any).parseJsonlEvent = parseGoogleAntigravityJsonlEvent;
-  // No `manualCompaction`: agy exposes no compaction command. Its slash-command
-  // surface is /agents /changelog /config /credits /effort /help /hooks /model
-  // /permissions /skills /usage, with nothing that compacts, and `/compact` is
-  // answered as ordinary chat. A control operation that merely asked the model
-  // to "summarise this conversation" would *append* a summary turn rather than
-  // shrink anything, while reporting success to openclaw. The bundled
-  // google-gemini-cli backend takes the same shape: `ownsNativeCompaction`
-  // without a manual control operation, so `/compact` fails loudly instead of
-  // silently doing nothing.
-
   return backend;
 }

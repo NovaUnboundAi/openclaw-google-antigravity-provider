@@ -12,8 +12,12 @@
 //
 //   AGY_ERROR: {json}     — turn died with a model or agent-side failure;
 //                           agy exits code 3 after this line.
-//   [agy] print timeout … — --print-timeout expired mid-turn; agy returns
-//                           partial stdout and exits code 0.
+//   [agy] print timeout … — --print-timeout expired mid-turn. agy 1.2.6
+//                           returned partial stdout and exited 0; agy 1.5.30
+//                           exits 3, prints an AGY_ERROR line too, and puts an
+//                           ERROR result on stdout itself. The synthesised
+//                           event is then a harmless duplicate: OpenClaw keeps
+//                           the first error.
 
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
@@ -103,17 +107,17 @@ function extractAgyErrorMessage(payload: string): string | undefined {
     }
   }
 
+  // agy 1.5.30 names the canonical status `status`; older builds used
+  // `canonical_status`.
   const status: string[] = [];
-  for (const [key, label] of [
-    ["canonical_status", "status"],
-    ["http_code", "http"],
-    ["grpc_code", "grpc"],
-    ["error_id", "id"],
+  for (const [keys, label] of [
+    [["canonical_status", "status"], "status"],
+    [["http_code"], "http"],
+    [["grpc_code"], "grpc"],
+    [["error_id"], "id"],
   ] as const) {
-    const value = parsed[key];
-    if (value !== undefined && value !== null && value !== "") {
-      status.push(`${label}=${String(value)}`);
-    }
+    const value = keys.map((key) => parsed[key]).find((v) => v !== undefined && v !== null && v !== "");
+    if (value !== undefined) status.push(`${label}=${String(value)}`);
   }
   if (parsed.retryable === true) status.push("retryable=true");
   else if (parsed.retryable === false) status.push("retryable=false");
