@@ -186,14 +186,17 @@ turn the wrapper:
    carry the `⟦openclaw:ctx⟧` marker, because agy already holds that history.
    Sender metadata (`Conversation info`) and `Active goal` are kept. Fresh
    conversations get the whole prompt.
-3. Creates a private `0700` temp directory with:
+3. Uses a private `0700` temp directory, the same one for as long as the
+   working directory, MCP server names and system prompt stay the same, with:
    - `.agents/mcp_config.json`: OpenClaw's loopback MCP server as `openclaw`,
      with this run's bearer token;
    - `.agents/rules/openclaw-*.md`: the system prompt as `trigger: always_on`
      rules, split under agy's 24 KB-per-rule cap, plus a note that tells agy
      the directory is configuration, not project files.
-4. Runs `agy … --add-dir <that directory>`, which makes agy load both, and
-   deletes the directory afterwards.
+4. Runs `agy … --add-dir <that directory>`, which makes agy load both, then
+   removes the MCP file with the bearer token. Keeping the path and rules
+   identical is what lets agy reuse its prompt cache on the next turn; a run
+   that finds the directory in use gets a throwaway one.
 5. Watches agy's stderr for `AGY_ERROR: {…}` and `[agy] print timeout …` and
    appends an error result so OpenClaw does not accept partial output as an
    answer.

@@ -1,4 +1,4 @@
-# Handoff — google-antigravity-cli 0.5.1
+# Handoff — google-antigravity-cli 0.5.2
 
 State: `npm test` (265 cases in 24 files), `npm run typecheck`,
 `npm run build` and `npm audit --omit=dev` all pass against the OpenClaw
@@ -82,6 +82,11 @@ Check these first when a new agy release breaks something.
   `agy conversations compact` skips conversations touched in the last 10
   minutes and only shrinks idle ones.
 - A fresh conversation is about 480 KB on disk.
+- Prompt caching works across turns of one conversation, but only while the
+  `--add-dir` path and the rule files stay byte-identical; a changed path or
+  any changed rule byte drops the cached share to 0. A changed MCP config
+  (for example a new bearer token) does not. agy's own instructions and tools
+  are about 10,800 input tokens per model call.
 - When signed out (or, on macOS, when the keychain is locked, as in an SSH
   session) `agy --help` shows a reduced flag set and `agy models` says "Please
   sign in". Run `agy --print "say ok"` before concluding a flag is missing.

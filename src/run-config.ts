@@ -13,8 +13,9 @@
 //     OpenClaw also includes the workspace bootstrap files (AGENTS.md, SOUL.md,
 //     …) and stops discarding the agy session whenever the prompt changes.
 //
-// The directory is created with mode 0700 and removed when the run ends.
+// The directory is private (0700) and reused across runs; see buildRunConfig.
 
+import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -104,28 +105,6 @@ export function buildRunNotice(params: {
   return ruleFile("OpenClaw run configuration", lines.join("\n"));
 }
 
-export type RunConfigIo = {
-  readonly readFile: (p: string) => Promise<string>;
-  readonly writeFile: (p: string, data: string) => Promise<void>;
-  readonly mkdtemp: (prefix: string) => Promise<string>;
-  readonly mkdir: (p: string) => Promise<void>;
-  readonly rm: (p: string) => Promise<void>;
-};
-
-const defaultIo: RunConfigIo = {
-  readFile: (p) => fsp.readFile(p, "utf8"),
-  writeFile: (p, data) => fsp.writeFile(p, data, { encoding: "utf8", mode: 0o600 }),
-  mkdtemp: async (prefix) => {
-    const dir = await fsp.mkdtemp(prefix);
-    await fsp.chmod(dir, 0o700);
-    return dir;
-  },
-  mkdir: async (p) => {
-    await fsp.mkdir(p, { recursive: true, mode: 0o700 });
-  },
-  rm: (p) => fsp.rm(p, { recursive: true, force: true }),
-};
-
 export type BuildRunConfigParams = {
   readonly cwd: string;
   /** openclaw's materialised MCP settings (GEMINI_CLI_SYSTEM_SETTINGS_PATH). */
@@ -133,24 +112,28 @@ export type BuildRunConfigParams = {
   readonly exposeTools: boolean;
   readonly systemPrompt?: string;
   readonly tmpDir?: string;
-  readonly io?: RunConfigIo;
 };
 
 export type RunConfig = {
   readonly dir: string;
   readonly mcpServers: readonly string[];
   readonly ruleFiles: number;
+  /** False when another run held the stable directory and a throwaway one was used. */
+  readonly reused: boolean;
   readonly cleanup: () => Promise<void>;
 };
 
+// Stable directories unused for this long are removed by later runs.
+export const STALE_RUN_DIR_MS = 7 * 24 * 60 * 60 * 1000;
+const LOCK_FILE = ".lock";
+
 async function readMcpServers(
-  io: RunConfigIo,
   settingsPath: string | undefined,
 ): Promise<Record<string, Record<string, unknown>>> {
   if (!settingsPath) return {};
   let raw: string;
   try {
-    raw = await io.readFile(settingsPath);
+    raw = await fsp.readFile(settingsPath, "utf8");
   } catch {
     return {};
   }
@@ -165,50 +148,158 @@ async function readMcpServers(
   }
 }
 
+function writePrivate(file: string, data: string): Promise<void> {
+  return fsp.writeFile(file, data, { encoding: "utf8", mode: 0o600 });
+}
+
+// The per-user parent of the stable directories. Refuses a path another user
+// could have planted or can write to.
+async function privateBase(tmpDir: string): Promise<string | undefined> {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const base = path.join(tmpDir, `openclaw-agy-${uid ?? "user"}`);
+  await fsp.mkdir(base, { recursive: true, mode: 0o700 });
+  const stat = await fsp.lstat(base);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+  if (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077) !== 0)) return undefined;
+  return base;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+// Exclusive use of a stable directory for one run. A lock left by a process
+// that no longer exists is taken over.
+async function acquireLock(dir: string): Promise<boolean> {
+  const lock = path.join(dir, LOCK_FILE);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await fsp.writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const pid = Number.parseInt(await fsp.readFile(lock, "utf8").catch(() => ""), 10);
+      if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) return false;
+      await fsp.rm(lock, { force: true });
+    }
+  }
+  return false;
+}
+
+async function pruneStaleDirs(base: string, keep: string): Promise<void> {
+  const now = Date.now();
+  for (const name of await fsp.readdir(base).catch(() => [] as string[])) {
+    const dir = path.join(base, name);
+    if (dir === keep) continue;
+    try {
+      const stat = await fsp.lstat(dir);
+      if (!stat.isDirectory() || now - stat.mtimeMs < STALE_RUN_DIR_MS) continue;
+      if (!(await acquireLock(dir))) continue;
+      await fsp.rm(dir, { recursive: true, force: true });
+    } catch {
+      // Best effort.
+    }
+  }
+}
+
+async function writeRunFiles(params: {
+  dir: string;
+  cwd: string;
+  servers: Record<string, Record<string, unknown>>;
+  prompt: string;
+}): Promise<number> {
+  const agentsDir = path.join(params.dir, ".agents");
+  const rulesDir = path.join(agentsDir, "rules");
+  await fsp.mkdir(rulesDir, { recursive: true, mode: 0o700 });
+
+  const names = Object.keys(params.servers);
+  const mcpPath = path.join(agentsDir, "mcp_config.json");
+  if (names.length > 0) {
+    await writePrivate(mcpPath, `${JSON.stringify({ mcpServers: params.servers }, null, 2)}\n`);
+  } else {
+    await fsp.rm(mcpPath, { force: true });
+  }
+
+  const rules = new Map<string, string>();
+  rules.set("openclaw-00-run.md", buildRunNotice({ runDir: params.dir, cwd: params.cwd, mcpServerNames: names }));
+  if (params.prompt) {
+    const bounded = Buffer.byteLength(params.prompt, "utf8") > MAX_SYSTEM_PROMPT_BYTES
+      ? `${chunkUtf8(params.prompt, MAX_SYSTEM_PROMPT_BYTES)[0]}\n[truncated]`
+      : params.prompt;
+    const chunks = chunkUtf8(bounded);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const index = String(i + 1).padStart(3, "0");
+      const title = chunks.length > 1
+        ? `OpenClaw system instructions (part ${i + 1} of ${chunks.length})`
+        : "OpenClaw system instructions";
+      rules.set(`openclaw-${index}-system.md`, ruleFile(title, chunks[i]!));
+    }
+  }
+  for (const name of await fsp.readdir(rulesDir)) {
+    if (!rules.has(name)) await fsp.rm(path.join(rulesDir, name), { force: true });
+  }
+  for (const [name, content] of rules) {
+    const file = path.join(rulesDir, name);
+    const current = await fsp.readFile(file, "utf8").catch(() => undefined);
+    if (current !== content) await writePrivate(file, content);
+  }
+  return rules.size;
+}
+
 // Returns undefined when the run needs no private configuration at all.
+//
+// agy only reuses its prompt cache from one turn to the next when the
+// `--add-dir` path and every rule file are byte-identical; a fresh directory
+// per run made every call pay for the whole conversation again. The directory
+// is therefore derived from what goes into the rules (working directory, MCP
+// server names, system prompt) and reused while that stays the same. Only the
+// MCP file, which carries this run's bearer token, changes per run, and it is
+// removed when the run ends. A run that finds the directory in use by another
+// live run gets a throwaway directory instead.
 export async function buildRunConfig(params: BuildRunConfigParams): Promise<RunConfig | undefined> {
-  const io = params.io ?? defaultIo;
-  const servers = params.exposeTools ? await readMcpServers(io, params.mcpSettingsPath) : {};
+  const servers = params.exposeTools ? await readMcpServers(params.mcpSettingsPath) : {};
   const prompt = params.systemPrompt?.trim() ?? "";
   if (Object.keys(servers).length === 0 && !prompt) return undefined;
+  const names = Object.keys(servers);
+  const tmpDir = params.tmpDir ?? os.tmpdir();
 
-  const dir = await io.mkdtemp(path.join(params.tmpDir ?? os.tmpdir(), "openclaw-agy-run-"));
-  const cleanup = () => io.rm(dir).catch(() => undefined);
+  const key = createHash("sha256")
+    .update(JSON.stringify([params.cwd, [...names].sort(), prompt]))
+    .digest("hex")
+    .slice(0, 24);
+  const base = await privateBase(tmpDir).catch(() => undefined);
+  let dir: string | undefined;
+  if (base) {
+    const stable = path.join(base, key);
+    await fsp.mkdir(stable, { recursive: true, mode: 0o700 });
+    if (await acquireLock(stable)) dir = stable;
+  }
+  const reused = dir !== undefined;
+  if (!dir) {
+    dir = await fsp.mkdtemp(path.join(tmpDir, "openclaw-agy-run-"));
+    await fsp.chmod(dir, 0o700);
+  }
+  const runDir = dir;
+
+  const cleanup = async () => {
+    if (!reused) {
+      await fsp.rm(runDir, { recursive: true, force: true }).catch(() => undefined);
+      return;
+    }
+    await fsp.rm(path.join(runDir, ".agents", "mcp_config.json"), { force: true }).catch(() => undefined);
+    const now = new Date();
+    await fsp.utimes(runDir, now, now).catch(() => undefined);
+    await fsp.rm(path.join(runDir, LOCK_FILE), { force: true }).catch(() => undefined);
+    if (base) await pruneStaleDirs(base, runDir);
+  };
   try {
-    const agentsDir = path.join(dir, ".agents");
-    const rulesDir = path.join(agentsDir, "rules");
-    await io.mkdir(rulesDir);
-
-    const names = Object.keys(servers);
-    if (names.length > 0) {
-      await io.writeFile(
-        path.join(agentsDir, "mcp_config.json"),
-        `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`,
-      );
-    }
-
-    let ruleFiles = 0;
-    await io.writeFile(
-      path.join(rulesDir, "openclaw-00-run.md"),
-      buildRunNotice({ runDir: dir, cwd: params.cwd, mcpServerNames: names }),
-    );
-    ruleFiles += 1;
-
-    if (prompt) {
-      const bounded = Buffer.byteLength(prompt, "utf8") > MAX_SYSTEM_PROMPT_BYTES
-        ? `${chunkUtf8(prompt, MAX_SYSTEM_PROMPT_BYTES)[0]}\n[truncated]`
-        : prompt;
-      const chunks = chunkUtf8(bounded);
-      for (let i = 0; i < chunks.length; i += 1) {
-        const index = String(i + 1).padStart(3, "0");
-        const title = chunks.length > 1
-          ? `OpenClaw system instructions (part ${i + 1} of ${chunks.length})`
-          : "OpenClaw system instructions";
-        await io.writeFile(path.join(rulesDir, `openclaw-${index}-system.md`), ruleFile(title, chunks[i]!));
-        ruleFiles += 1;
-      }
-    }
-    return { dir, mcpServers: names, ruleFiles, cleanup };
+    const ruleFiles = await writeRunFiles({ dir: runDir, cwd: params.cwd, servers, prompt });
+    return { dir: runDir, mcpServers: names, ruleFiles, reused, cleanup };
   } catch (error) {
     await cleanup();
     throw error;

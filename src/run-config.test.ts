@@ -118,7 +118,52 @@ describe("buildRunConfig", () => {
     expect(system).toContain("You are Juno.\n\nBe kind.");
 
     await config!.cleanup();
-    await expect(fs.stat(dir)).rejects.toThrow(/ENOENT/);
+    // The rules stay for the next turn; the bearer token and the lock do not.
+    await expect(fs.stat(path.join(dir, ".agents", "mcp_config.json"))).rejects.toThrow(/ENOENT/);
+    await expect(fs.stat(path.join(dir, ".lock"))).rejects.toThrow(/ENOENT/);
+    expect(await fs.readFile(path.join(dir, ".agents", "rules", "openclaw-001-system.md"), "utf8")).toContain("Be kind.");
+  });
+
+  it("reuses one directory while the rules stay the same, so agy can keep its prompt cache", async () => {
+    const base = await tmp();
+    const run = (systemPrompt: string, cwd = "/w") => buildRunConfig({ cwd, exposeTools: false, systemPrompt, tmpDir: base });
+    const first = (await run("A"))!;
+    await first.cleanup();
+    const second = (await run("A"))!;
+    expect(second.dir).toBe(first.dir);
+    expect(second.reused).toBe(true);
+    await second.cleanup();
+    expect((await run("B"))!.dir).not.toBe(first.dir);
+    expect((await run("A", "/other"))!.dir).not.toBe(first.dir);
+  });
+
+  it("gives a concurrent run a throwaway directory and takes over a dead run's lock", async () => {
+    const base = await tmp();
+    const run = () => buildRunConfig({ cwd: "/w", exposeTools: false, systemPrompt: "A", tmpDir: base });
+    const held = (await run())!;
+    const concurrent = (await run())!;
+    expect(concurrent.reused).toBe(false);
+    expect(concurrent.dir).not.toBe(held.dir);
+    await concurrent.cleanup();
+    await expect(fs.stat(concurrent.dir)).rejects.toThrow(/ENOENT/);
+
+    // A crashed run leaves its lock behind.
+    await fs.writeFile(path.join(held.dir, ".lock"), "999999999");
+    const next = (await run())!;
+    expect(next.dir).toBe(held.dir);
+    expect(next.reused).toBe(true);
+  });
+
+  it("removes stable directories nobody used for a week", async () => {
+    const base = await tmp();
+    const old = (await buildRunConfig({ cwd: "/w", exposeTools: false, systemPrompt: "old", tmpDir: base }))!;
+    await old.cleanup();
+    const longAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    await fs.utimes(old.dir, longAgo, longAgo);
+    const current = (await buildRunConfig({ cwd: "/w", exposeTools: false, systemPrompt: "new", tmpDir: base }))!;
+    await current.cleanup();
+    await expect(fs.stat(old.dir)).rejects.toThrow(/ENOENT/);
+    expect((await fs.stat(current.dir)).isDirectory()).toBe(true);
   });
 
   it("splits a large system prompt across rule files under agy's 24 KB cap", async () => {

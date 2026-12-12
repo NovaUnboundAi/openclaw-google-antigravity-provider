@@ -33,6 +33,20 @@
 - `userDataDir` only changes where the plugin reads agy's data. agy has no
   setting to move its store.
 
+## Fixed in 0.5.2
+
+- **agy's prompt cache never hit, so every turn paid for the whole
+  conversation again.** agy reuses its cache between turns only when the
+  `--add-dir` path and every rule file are byte-identical. Each run used a new
+  random directory whose path was also written into a rule, so the cached
+  share was always 0. Measured on agy 1.5.30 with a 51 KB system prompt:
+  about 19,000 uncached input tokens on every turn before, about 2,300
+  uncached plus 17,300 cached after. The directory is now derived from the
+  working directory, MCP server names and system prompt, reused while they
+  stay the same, and locked per run; only the MCP file with the run's bearer
+  token changes, and it is removed when the run ends. Unused directories are
+  pruned after a week.
+
 ## Fixed in 0.5.1
 
 - **Tool lines showed no call.** agy's tool names and arguments (`call_mcp_tool

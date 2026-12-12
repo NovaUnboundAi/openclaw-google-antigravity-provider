@@ -119,6 +119,7 @@ async function runWrapperWithArgv(args: string[], env: Record<string, string> = 
       env: {
         PATH: process.env.PATH,
         HOME: home,
+        TMPDIR: root,
         OPENCLAW_ANTIGRAVITY_REAL_COMMAND: process.execPath,
         ...env,
       },
@@ -161,8 +162,10 @@ describe("agy wrapper per-run configuration", () => {
     expect(result.seen!.mcp).toEqual({
       mcpServers: { openclaw: { serverUrl: "http://127.0.0.1:9/mcp", headers: { Authorization: "Bearer t" } } },
     });
-    // The private directory is gone after the run.
-    await expect(fs.stat(argv[5]!)).rejects.toThrow(/ENOENT/);
+    // The private directory stays for the next turn (agy's prompt cache needs
+    // the same path and rules); the bearer token does not.
+    expect(argv[5]!.startsWith(result.root)).toBe(true);
+    await expect(fs.stat(path.join(argv[5]!, ".agents", "mcp_config.json"))).rejects.toThrow(/ENOENT/);
     // The user's own agy MCP config was never created.
     await expect(fs.stat(path.join(result.home, ".gemini", "config", "mcp_config.json"))).rejects.toThrow(/ENOENT/);
     expect(result.stdout).toContain('"response":"ok"');
