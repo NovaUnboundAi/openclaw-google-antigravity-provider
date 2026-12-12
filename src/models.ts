@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { runAgy, waitUnlessAborted, type AgyRunner } from "./agy-exec.ts";
 
 export type ModelInputModality = "text" | "image";
 
@@ -7,10 +7,6 @@ export type ModelInputModality = "text" | "image";
 // advertised them for the selected family.
 export const AGY_EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
 export type AgyEffort = (typeof AGY_EFFORT_LEVELS)[number];
-
-export function isAgyEffort(value: unknown): value is AgyEffort {
-  return typeof value === "string" && (AGY_EFFORT_LEVELS as readonly string[]).includes(value);
-}
 
 export type AntigravityModel = {
   readonly id: string;
@@ -152,72 +148,6 @@ export function knownEffortsForModel(modelId: string): readonly AgyEffort[] | un
   return models.find((model) => model.id === modelId)?.efforts;
 }
 
-export type AgyModelsResult = {
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exitCode: number;
-};
-
-export type AgyModelsRunner = (options: {
-  command: string;
-  timeoutMs: number;
-  signal?: AbortSignal;
-}) => Promise<AgyModelsResult>;
-
-// Real runner: non-blocking spawn, honors AbortSignal, kills on timeout.
-export const runAgyModels: AgyModelsRunner = ({ command, timeoutMs, signal }) =>
-  new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException("Aborted", "AbortError"));
-      return;
-    }
-    const child = spawn(command, ["models"], { stdio: ["ignore", "pipe", "pipe"] });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    let settled = false;
-
-    const cleanup = () => {
-      signal?.removeEventListener("abort", onAbort);
-      clearTimeout(timer);
-    };
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      child.kill("SIGKILL");
-      cleanup();
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill("SIGKILL");
-      cleanup();
-      reject(new Error(`agy models timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-
-    signal?.addEventListener("abort", onAbort);
-    child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    });
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-        exitCode: code ?? 0,
-      });
-    });
-  });
-
 // Module-level cache. In-flight promise dedupes concurrent callers; a
 // successful fetch stays warm for TTL; on refresh error we prefer the last
 // known good over the static fallback.
@@ -228,10 +158,12 @@ type CacheEntry = {
 };
 let cache: CacheEntry | null = null;
 let inFlight: Promise<readonly AntigravityModel[] | null> | null = null;
+let cacheGeneration = 0;
 
 export function clearAntigravityModelsCache(): void {
   cache = null;
   inFlight = null;
+  cacheGeneration += 1;
 }
 
 export type FetchAntigravityModelsOptions = {
@@ -239,19 +171,23 @@ export type FetchAntigravityModelsOptions = {
   timeoutMs?: number;
   ttlMs?: number;
   signal?: AbortSignal;
-  runner?: AgyModelsRunner;
+  runner?: AgyRunner;
   now?: () => number;
 };
 
+// One fetch serves every concurrent caller, so it is not tied to any single
+// caller's AbortSignal: it runs under its own timeout and warms the cache even
+// when the caller that started it has stopped waiting.
 async function fetchFresh(
   options: FetchAntigravityModelsOptions,
 ): Promise<readonly AntigravityModel[] | null> {
-  const runner = options.runner ?? runAgyModels;
+  const runner = options.runner ?? runAgy;
   try {
     const result = await runner({
-      command: options.command ?? "agy",
+      ...(options.command ? { command: options.command } : {}),
+      args: ["models"],
       timeoutMs: options.timeoutMs ?? DEFAULT_LIVE_TIMEOUT_MS,
-      signal: options.signal,
+      maxOutputBytes: 1024 * 1024,
     });
     if (result.exitCode !== 0) return null;
     const parsed = parseAgyModelsOutput(`${result.stdout}\n${result.stderr}`);
@@ -282,27 +218,25 @@ export async function getLiveAntigravityModels(
   }
 
   if (!inFlight) {
-    inFlight = fetchFresh(options).finally(() => {
-      inFlight = null;
-    });
+    const generation = cacheGeneration;
+    inFlight = fetchFresh(options)
+      .then((models) => {
+        // The fetch owns the cache write, so an answer that arrives after its
+        // first caller gave up is still kept for the next one.
+        if (models && generation === cacheGeneration) {
+          const fetchedAt = now();
+          cache = { models, fetchedAt, expiresAt: fetchedAt + ttlMs };
+        }
+        return models;
+      })
+      .finally(() => {
+        if (generation === cacheGeneration) inFlight = null;
+      });
   }
 
-  const fetched = await inFlight;
-  const settleTime = now();
-
-  if (fetched) {
-    cache = {
-      models: fetched,
-      fetchedAt: settleTime,
-      expiresAt: settleTime + ttlMs,
-    };
-    return { ...cache, source: "live" };
-  }
-
-  // Fresh fetch failed. Prefer stale cache over signaling "no live catalog".
-  if (cache) {
-    return { ...cache, source: "cache" };
-  }
-
+  // A caller whose signal aborts stops waiting and gets whatever is cached.
+  const fetched = await waitUnlessAborted(inFlight, options.signal).catch(() => null);
+  // Fresh fetch failed or was abandoned: prefer a stale list over none.
+  if (cache) return { ...cache, source: fetched ? "live" : "cache" };
   return null;
 }
