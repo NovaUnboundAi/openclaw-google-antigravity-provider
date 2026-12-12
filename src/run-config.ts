@@ -155,7 +155,7 @@ async function readMcpServers(
     return {};
   }
   try {
-    return buildInjectedServers(JSON.parse(raw), "");
+    return buildInjectedServers(JSON.parse(raw));
   } catch {
     // eslint-disable-next-line no-console
     console.warn(

@@ -124,11 +124,23 @@ export async function prepareExactToolExecution(params: {
       `Do not start background work; complete the requested task synchronously.\n` +
       (hostPrompt ? `\n# OpenClaw system instructions\n${hostPrompt}\n` : "");
     await fs.writeFile(path.join(agentDir, `${id}.md`), `---\n${JSON.stringify(agent, null, 2)}\n---\n${body}`, { mode: 0o600 });
-    return { args: [...args, "--agent", id, "--add-dir", root], cleanup };
+    // The run has no --dangerously-skip-permissions, and headless agy denies
+    // any MCP call it would have to ask about ("mcp" permission). Allow
+    // exactly the capped tools on the private server for this session;
+    // everything else stays denied, on top of the PreToolUse guard.
+    const permissions = cap.openClaw.length > 0
+      ? ["--settings", JSON.stringify({ permissions: { allow: cap.openClaw.map((tool) => `mcp(${id}/${tool})`) } })]
+      : [];
+    return { args: [...args, ...permissions, "--agent", id, "--add-dir", root], cleanup };
   } catch (error) {
     await cleanup();
     throw error;
   }
+}
+
+// The id of the conversation a stream-json line belongs to, if it names one.
+export function conversationIdOf(line: string): string | undefined {
+  return /"conversation_id":"([A-Za-z0-9_-]{8,64})"/.exec(line)?.[1];
 }
 
 // A restricted run uses a private, throwaway agy conversation. Removing its

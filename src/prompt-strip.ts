@@ -106,7 +106,12 @@ function stripLabelBlocks(text: string): string {
           break;
         }
       }
-      result = result.slice(0, sliceStart) + result.slice(blockEnd);
+      // Both the whitespace before the block and its terminating blank line
+      // are consumed, so put one paragraph break back between what remains;
+      // otherwise the text before and after the block ends up on one line.
+      const before = result.slice(0, sliceStart);
+      const after = result.slice(blockEnd);
+      result = before && after ? `${before}\n\n${after}` : before + after;
     }
   }
   return result;
@@ -123,7 +128,7 @@ export function stripOpenClawChannelContext(prompt: string): string {
 
 // Returns the index and value of the `--print` (or `-p`, `--prompt`) argument
 // in an argv-style list, or undefined when the flag isn't present.
-export function findPrintArg(
+function findPrintArg(
   args: readonly string[],
 ): { index: number; value: string } | undefined {
   for (let i = 0; i < args.length; i += 1) {
@@ -138,7 +143,7 @@ export function findPrintArg(
 }
 
 // True when the argv resumes an existing agy conversation.
-export function isResumeArgv(args: readonly string[]): boolean {
+function isResumeArgv(args: readonly string[]): boolean {
   return args.some(
     (arg) =>
       arg === "--conversation" || arg === "--resume" || arg === "-r" ||

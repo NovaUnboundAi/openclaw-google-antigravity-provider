@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -88,6 +88,7 @@ describe("exact Antigravity tool cap", () => {
       expect(agent.mcpServers).toEqual([]);
       expect(agent.inheritMcp).toBe(false);
       expect(agent.plugins).toHaveLength(1);
+      expect(prepared.args).not.toContain("--settings");
     } finally { await prepared.cleanup(); }
   });
 
@@ -104,6 +105,11 @@ describe("exact Antigravity tool cap", () => {
       expect(raw).toContain('"inheritCustomizations": false');
       expect(raw).toContain('"excludeDefaultComponents": true');
       expect(raw).not.toContain("must-not-run");
+      // Headless agy denies MCP calls it would have to ask about, so exactly
+      // the capped tools are allowed on the private server for this session.
+      expect(JSON.parse(prepared.args[prepared.args.indexOf("--settings") + 1]!)).toEqual({
+        permissions: { allow: [`mcp(${agentName}/read)`] },
+      });
       expect((await fs.stat(root)).mode & 0o777).toBe(0o700);
       expect((await fs.stat(agentPath)).mode & 0o777).toBe(0o600);
       await prepared.cleanup();
@@ -157,6 +163,38 @@ process.stdout.write(JSON.stringify({ args, agent }), () => process.exit(Number(
       await expect(fs.stat(stagedRoot!)).rejects.toThrow();
     } finally {
       if (stagedRoot) await fs.rm(stagedRoot, { recursive: true, force: true });
+      await fs.rm(fixture, { recursive: true, force: true });
+    }
+  });
+  it("hides the throwaway conversation from OpenClaw and deletes it afterwards", async () => {
+    const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "agy-wrapper-test-"));
+    try {
+      const command = path.join(fixture, "agy.cjs");
+      const capture = path.join(fixture, "calls.jsonl");
+      const id = "11111111-2222-4333-8444-555555555555";
+      await fs.writeFile(command, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.AGY_TEST_CAPTURE, JSON.stringify(args.slice(0, 4)) + "\\n");
+if (args[0] !== "conversations") {
+  console.log(JSON.stringify({ event: "init", conversation_id: "${id}" }));
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: "${id}", status: "SUCCESS", response: "done" } }));
+}
+`, { mode: 0o700 });
+      const wrapper = fileURLToPath(new URL("./agy-strip-wrapper.ts", import.meta.url));
+      const { stdout } = await promisify(execFile)(process.execPath, [wrapper, "--print", "test"], { env: {
+        ...process.env,
+        OPENCLAW_ANTIGRAVITY_REAL_COMMAND: command,
+        [EXACT_CAP_ENV]: JSON.stringify({ native: [], openClaw: [] }),
+        AGY_TEST_CAPTURE: capture,
+      } });
+      expect(stdout).toContain('"response":"done"');
+      expect(stdout).not.toContain(id);
+      await vi.waitFor(async () => {
+        const calls = (await fs.readFile(capture, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+        expect(calls.at(-1)).toEqual(["conversations", "clean", "--yes", id]);
+      }, { timeout: 10_000 });
+    } finally {
       await fs.rm(fixture, { recursive: true, force: true });
     }
   });

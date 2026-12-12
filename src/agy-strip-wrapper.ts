@@ -14,7 +14,8 @@
 //     `prepareExecution`: OpenClaw's MCP capture attempt runs after that hook
 //     and rewrites GEMINI_CLI_SYSTEM_SETTINGS_PATH with the bound capture key.
 //     Restricted (exact tool cap) runs use their own private agent instead
-//     (src/exact-tools.ts) and never see the user's MCP servers.
+//     (src/exact-tools.ts) and never see the user's MCP servers; their
+//     throwaway conversation is deleted once the run ends.
 // (4) Sniff agy's stderr for terminal markers the stream-json stdout channel
 //     doesn't cover (`AGY_ERROR: {json}`, `[agy] print timeout …`, and
 //     `jetski: no output produced …`) and append a synthesised
@@ -28,7 +29,13 @@ import fsp from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { removeLegacyBridgeEntries, resolveAgyMcpConfigPath } from "./mcp-bridge.ts";
 import { stripArgvChannelContext } from "./prompt-strip.ts";
-import { EXACT_CAP_ARG, EXACT_CAP_ENV, prepareExactToolExecution, redactConversationIds } from "./exact-tools.ts";
+import {
+  conversationIdOf,
+  EXACT_CAP_ARG,
+  EXACT_CAP_ENV,
+  prepareExactToolExecution,
+  redactConversationIds,
+} from "./exact-tools.ts";
 import { serializeAgyIncidentAsResult, sniffAgyStderr } from "./agy-stderr-sniff.ts";
 import { buildRunConfig, extractSystemPromptFileArg, MAX_SYSTEM_PROMPT_BYTES } from "./run-config.ts";
 
@@ -127,10 +134,12 @@ async function main(): Promise<never> {
   });
 
   let stdoutDone: Promise<void> = Promise.resolve();
+  let throwawayConversationId: string | undefined;
   if (restricted && child.stdout) {
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     stdoutDone = (async () => {
       for await (const line of lines) {
+        throwawayConversationId ??= conversationIdOf(line);
         await writeAndDrain(process.stdout, `${redactConversationIds(line)}\n`);
       }
     })().catch(() => undefined);
@@ -176,6 +185,19 @@ async function main(): Promise<never> {
         }
       }
       await cleanup?.().catch(() => undefined);
+      if (throwawayConversationId) {
+        // Nothing ever resumes a restricted run's conversation. Delete it in
+        // the background so it neither piles up in agy's store (about 0.5 MB
+        // each) nor shows in the session catalog; the wrapper does not wait.
+        spawn(command, ["conversations", "clean", "--yes", throwawayConversationId], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+          env: process.env,
+        })
+          .on("error", () => undefined)
+          .unref();
+      }
       if (signal) {
         // Our own handlers for these signals only forward to the (now dead)
         // child, so re-raising without removing them was a no-op and the
