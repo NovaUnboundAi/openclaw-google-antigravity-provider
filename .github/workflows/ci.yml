@@ -18,7 +18,9 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm audit
+      # The plugin has no runtime dependencies; advisories inside the dev-only
+      # openclaw SDK package (its bundled npm) never reach the gateway.
+      - run: npm audit --omit=dev
       - run: npm test
       - run: npm run typecheck
       - run: npm run build

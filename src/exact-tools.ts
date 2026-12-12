@@ -5,6 +5,10 @@ import { randomBytes } from "node:crypto";
 import { generateGuardPlugin } from "./exact-tool-guard.ts";
 
 export const EXACT_CAP_ENV = "OPENCLAW_ANTIGRAVITY_EXACT_TOOL_CAP";
+// Wrapper-only argv marker the backend appends whenever it restricted the
+// argv for a cap. The wrapper refuses to run when the marker arrives without
+// the cap in its environment, so losing the variable fails closed.
+export const EXACT_CAP_ARG = "--openclaw-exact-tool-cap";
 export type ExactToolCap = { native: string[]; openClaw: string[] };
 
 export function validateExactCap(value: unknown): ExactToolCap {
@@ -82,6 +86,8 @@ export function scopedMcpServer(settings: unknown, name: string): Record<string,
 export async function prepareExactToolExecution(params: {
   args: readonly string[];
   env: NodeJS.ProcessEnv;
+  /** OpenClaw's system prompt for this run, appended to the agent body. */
+  systemPrompt?: string;
 }): Promise<{ args: string[]; cleanup: () => Promise<void> }> {
   const encoded = params.env[EXACT_CAP_ENV];
   if (!encoded || encoded.length > 256000) throw new Error("Missing Antigravity exact cap");
@@ -111,14 +117,35 @@ export async function prepareExactToolExecution(params: {
       excludeDefaultComponents: true, inheritCustomizations: false, inheritMcp: false,
       tools: [], mcpServers: servers, plugins: [guardDir],
     };
-    const body = `You are Morrow, running a host-scoped OpenClaw task. Follow the host instructions in the request. ` +
+    const hostPrompt = params.systemPrompt?.trim();
+    const body = `You are running a host-scoped OpenClaw task. Follow the host instructions in the request. ` +
       `All actions must use the MCP server named ${id}. Its available tools are ${cap.openClaw.join(", ") || "none"}. ` +
       `Use call_mcp_tool with that exact server name; native actions and other servers are unavailable. ` +
-      `Do not start background work; complete the requested task synchronously.\n`;
+      `Do not start background work; complete the requested task synchronously.\n` +
+      (hostPrompt ? `\n# OpenClaw system instructions\n${hostPrompt}\n` : "");
     await fs.writeFile(path.join(agentDir, `${id}.md`), `---\n${JSON.stringify(agent, null, 2)}\n---\n${body}`, { mode: 0o600 });
     return { args: [...args, "--agent", id, "--add-dir", root], cleanup };
   } catch (error) {
     await cleanup();
     throw error;
   }
+}
+
+// A restricted run uses a private, throwaway agy conversation. Removing its
+// id from the stream keeps OpenClaw from binding the chat to it, so the next
+// unrestricted turn does not resume a conversation created under the cap.
+export function redactConversationIds(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{")) return line;
+  let record: any;
+  try {
+    record = JSON.parse(trimmed);
+  } catch {
+    return line;
+  }
+  if (!record || typeof record !== "object") return line;
+  delete record.conversation_id;
+  if (record.step_update && typeof record.step_update === "object") delete record.step_update.conversation_id;
+  if (record.result && typeof record.result === "object") delete record.result.conversation_id;
+  return JSON.stringify(record);
 }

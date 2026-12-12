@@ -6,6 +6,7 @@
 // without dropping into a terminal for `openclaw sessions compact`
 // gymnastics.
 
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { OpenClawPluginCommandDefinition } from "openclaw/plugin-sdk/plugin-entry";
@@ -16,7 +17,26 @@ import {
   summaryPrimaryCwd,
 } from "./session-catalog-sources.js";
 
+// Runs a short read-only agy subcommand and returns its text output.
+export type AgyTextRunner = (args: readonly string[]) => Promise<string>;
+
+const runAgyText: AgyTextRunner = (args) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      "agy",
+      [...args],
+      { timeout: 45_000, maxBuffer: 1024 * 1024, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        const text = `${stdout ?? ""}${stderr ? `\n${stderr}` : ""}`.trim();
+        if (error && !text) reject(error);
+        else resolve(text);
+      },
+    );
+  });
+
 const HELP_LINES = [
+  "/antigravity usage            — show the signed-in account's remaining agy quota",
+  "/antigravity models           — list the models this account can use",
   "/antigravity list [N]         — show the N most-recent agy conversations (default 10)",
   "/antigravity status <id>      — show size + step count for a conversation",
   "/antigravity reset <id>       — back up and drop the on-disk agy state so the next turn starts fresh",
@@ -25,6 +45,7 @@ const HELP_LINES = [
 
 export function buildAntigravityCommand(
   env: NodeJS.ProcessEnv = process.env,
+  runText: AgyTextRunner = runAgyText,
 ): OpenClawPluginCommandDefinition {
   return {
     name: "antigravity",
@@ -38,7 +59,7 @@ export function buildAntigravityCommand(
     // when only agy's side of the context needs a reset.
     agentPromptGuidance: [
       {
-        text: "When only the agy CLI backing state needs a reset (Gemini reports a huge cacheRead, or the sidebar shows an inflated context specifically for a google-antigravity-cli chat), prefer `/antigravity reset <conversationId>` over telling the owner to run `openclaw sessions compact --max-lines N`. The slash command backs up the on-disk agy SQLite and lets the catch-up hook re-seed recent turns; the openclaw transcript stays intact.",
+        text: "When only the agy CLI backing state needs a reset (Gemini reports a huge cacheRead, or the sidebar shows an inflated context specifically for a google-antigravity-cli chat), prefer `/antigravity reset <conversationId>` over telling the owner to run `openclaw sessions compact --max-lines N`. The slash command backs up the on-disk agy SQLite; agy then starts fresh while the openclaw transcript stays intact. Use `/antigravity usage` when an agy turn fails with a quota error.",
         surfaces: ["openclaw_main"],
       },
       {
@@ -54,6 +75,20 @@ export function buildAntigravityCommand(
 
       if (!sub || sub === "help") {
         return { text: HELP_LINES.join("\n") };
+      }
+
+      if (sub === "usage" || sub === "models") {
+        try {
+          const text = await runText([sub]);
+          const cleaned = text
+            .split(/\r?\n/)
+            .filter((line) => !/^Fetching available models/i.test(line))
+            .join("\n")
+            .trim();
+          return { text: cleaned || `agy ${sub} returned nothing.` };
+        } catch (error) {
+          return { text: `agy ${sub} failed: ${(error as Error).message}`, isError: true };
+        }
       }
 
       if (sub === "list") {
@@ -121,7 +156,7 @@ export function buildAntigravityCommand(
           text: [
             `Reset agy state for ${conversationId}.`,
             `Backup: ${backupPath}`,
-            `The next turn will start a fresh agy conversation; the catch-up hook will re-seed the recent openclaw transcript.`,
+            `The next turn will start a fresh agy conversation. The OpenClaw transcript is unchanged.`,
           ].join("\n"),
         };
       }

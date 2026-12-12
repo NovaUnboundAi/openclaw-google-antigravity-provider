@@ -121,14 +121,12 @@ describe("antigravity custom tools", () => {
     expect((result as any).details.reset).toBe(false);
   });
 
-  it("reset_binding refuses to run when the sender is not the owner", async () => {
+  it("offers none of the tools to a sender who is not the owner", () => {
+    // agy's store holds every local conversation, not just OpenClaw's.
     const nonOwnerTools = createAntigravityTools(
       { senderIsOwner: false } as any,
       { ANTIGRAVITY_USER_DATA_DIR: dataDir } as any,
     );
-    const reset = nonOwnerTools.find((t) => t.name === "antigravity_reset_binding")!;
-    await expect(
-      reset.execute("call1", { conversationId: "abcd1234" }, undefined, () => {}),
-    ).rejects.toThrow(/owner/i);
+    expect(nonOwnerTools).toEqual([]);
   });
 });

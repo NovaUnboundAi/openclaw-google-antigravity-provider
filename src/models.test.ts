@@ -8,6 +8,8 @@ import {
   getLiveAntigravityModels,
   parseAgyModelsOutput,
   runAgyModels,
+  GEMINI_EFFORT_SUFFIX,
+  knownEffortsForModel,
   STATIC_MODEL_FALLBACK,
   type AgyModelsRunner,
 } from "./models.js";
@@ -217,24 +219,47 @@ describe("getLiveAntigravityModels", () => {
 });
 
 describe("STATIC_MODEL_FALLBACK", () => {
-  it("exposes gemini families as collapsed base IDs", () => {
+  it("exposes a collapsed Gemini family with its effort levels", () => {
     const ids = STATIC_MODEL_FALLBACK.map((m) => m.id);
-    // Gemini families are collapsed; effort is supplied by the slider at
-    // execution time via `--effort`.
-    expect(ids).toContain("gemini-3.8-flash");
-    expect(ids).not.toContain("gemini-3.7-flash");
-    expect(ids).not.toContain("gemini-3.6-flash");
-    expect(ids).not.toContain("gemini-3.1-pro");
-    for (const suffix of ["-high", "-medium", "-low"]) {
-      expect(ids.some((id) => id.startsWith("gemini-") && id.endsWith(suffix))).toBe(false);
-    }
+    expect(ids).toEqual(["gemini-4-hydrogen"]);
+    for (const id of ids) expect(GEMINI_EFFORT_SUFFIX.test(id)).toBe(false);
+    expect(STATIC_MODEL_FALLBACK[0]!.efforts).toEqual(["low", "medium", "high", "xhigh"]);
+  });
+});
+
+describe("agy 1.5 effort catalog", () => {
+  // Verbatim `agy models` output from agy 1.5.30 (order as printed).
+  const AGY_1_5_30 = [
+    "Fetching available models...",
+    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+    "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+    "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+  ].join("\n");
+
+  afterEach(() => clearAntigravityModelsCache());
+
+  it("collapses xhigh rows and records the levels in ascending order", () => {
+    expect(parseAgyModelsOutput(AGY_1_5_30)).toEqual([
+      {
+        id: "gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        reasoning: true,
+        contextWindow: 1_000_000,
+        input: ["text", "image"],
+        efforts: ["low", "medium", "high", "xhigh"],
+      },
+    ]);
   });
 
-  it("keeps Claude/GPT-OSS IDs canonical (dashes, real suffix)", () => {
-    const ids = STATIC_MODEL_FALLBACK.map((m) => m.id);
-    expect(ids).toContain("claude-sonnet-4-6");
-    expect(ids).not.toContain("claude-sonnet-4.6");
-    expect(ids).toContain("gpt-oss-120b-medium");
-    expect(ids).not.toContain("gpt-oss-120b");
+  it("reports the live family's levels once a catalog was fetched", async () => {
+    const runner: AgyModelsRunner = async () => ({
+      stdout: "gemini-9-test-low\tT (Low)\ngemini-9-test-max\tT (Max)",
+      stderr: "",
+      exitCode: 0,
+    });
+    await getLiveAntigravityModels({ runner });
+    expect(knownEffortsForModel("gemini-9-test")).toEqual(["low", "max"]);
+    expect(knownEffortsForModel("claude-sonnet-4-6")).toBeUndefined();
   });
 });

@@ -37,6 +37,7 @@ describe("google-antigravity-cli CLI backend", () => {
       "30m0s",
       "--output-format",
       "stream-json",
+      "--disable-slash-commands",
       "--dangerously-skip-permissions",
     ]);
     expect(backend.config.resumeArgs?.[0]).toMatch(/agy-strip-wrapper\.(?:js|ts)$/);
@@ -49,6 +50,7 @@ describe("google-antigravity-cli CLI backend", () => {
       "30m0s",
       "--output-format",
       "stream-json",
+      "--disable-slash-commands",
       "--dangerously-skip-permissions",
     ]);
     expect(backend.config).toEqual(
@@ -58,12 +60,15 @@ describe("google-antigravity-cli CLI backend", () => {
         modelArg: "--model",
         sessionMode: "existing",
         serialize: true,
+        // agy has no system-prompt flag; the wrapper turns this file into
+        // per-run always-on rules, on every turn.
+        systemPromptFileArg: "--openclaw-system-prompt-file",
+        systemPromptWhen: "always",
       }),
     );
     expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES).toMatchObject({
-      flash: "gemini-3.8-flash",
-      pro: "gemini-3.1-pro",
-      "pro-high": "gemini-3.1-pro-high",
+      hydrogen: "gemini-4-hydrogen",
+      flash: "gemini-4-hydrogen",
       sonnet: "claude-sonnet-4-6",
     });
   });
@@ -115,6 +120,7 @@ describe("google-antigravity-cli CLI backend", () => {
       // default is supplied rather than omitted.
       "--effort",
       "low",
+      "--disable-slash-commands",
     ]);
 
     // 2. Custom print timeout in plugin config
@@ -150,6 +156,7 @@ describe("google-antigravity-cli CLI backend", () => {
       "stream-json",
       "--effort",
       "low",
+      "--disable-slash-commands",
     ]);
 
     // 3. Streaming explicitly disabled
@@ -182,6 +189,7 @@ describe("google-antigravity-cli CLI backend", () => {
       "--dangerously-skip-permissions",
       "--effort",
       "low",
+      "--disable-slash-commands",
     ]);
 
     const backend = buildGoogleAntigravityCliBackend();
@@ -206,46 +214,43 @@ describe("google-antigravity-cli CLI backend", () => {
   });
 
   describe("model aliases", () => {
-    it("keeps effort-naming shortcuts pointed at effort-baked ids", () => {
-      // Collapsing these to the base family would drop the level the user
-      // asked for and hand control back to the slider.
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES["flash-high"]).toBe("gemini-3.8-flash-high");
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES["flash-low"]).toBe("gemini-3.8-flash-low");
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES["pro-high"]).toBe("gemini-3.1-pro-high");
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES["pro-low"]).toBe("gemini-3.1-pro-low");
-    });
-
-    it("leaves bare shortcuts on the base family for the slider to drive", () => {
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES.flash).toBe("gemini-3.8-flash");
-      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES.pro).toBe("gemini-3.1-pro");
-    });
-
-    it("preserves current and legacy alias targets without redirecting explicit IDs", () => {
-      // Current catalog IDs and explicit legacy IDs retained for existing configs.
-      const real = new Set([
-        "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro",
-        "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
-        "gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low",
-        "gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low",
-        "gemini-3.1-pro-high", "gemini-3.1-pro-low",
-        "claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium",
-      ]);
+    it("points family shortcuts at collapsed base ids for the slider to drive", () => {
+      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES.hydrogen).toBe("gemini-4-hydrogen");
+      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES.neon).toBe("gemini-4-neon");
+      expect(GOOGLE_ANTIGRAVITY_MODEL_ALIASES.carbon).toBe("gemini-4-carbon");
       for (const [alias, target] of Object.entries(GOOGLE_ANTIGRAVITY_MODEL_ALIASES)) {
-        expect(real.has(target), `${alias} -> ${target}`).toBe(true);
+        if (target.startsWith("gemini-")) {
+          expect(/-(?:none|low|medium|high|xhigh|max)$/.test(target), alias).toBe(false);
+        }
+      }
+    });
+
+    it("never maps an alias onto another alias", () => {
+      for (const [alias, target] of Object.entries(GOOGLE_ANTIGRAVITY_MODEL_ALIASES)) {
+        expect(target in GOOGLE_ANTIGRAVITY_MODEL_ALIASES, `${alias} -> ${target}`).toBe(false);
       }
     });
   });
 
   describe("thinking level → --effort mapping", () => {
-    it("maps openclaw's 8 levels to agy's 3", () => {
-      expect(mapThinkingLevelToAgyEffort("off")).toBe("low");
+    it("maps openclaw's levels onto agy 1.5's effort scale", () => {
+      expect(mapThinkingLevelToAgyEffort("off")).toBe("none");
       expect(mapThinkingLevelToAgyEffort("minimal")).toBe("low");
       expect(mapThinkingLevelToAgyEffort("low")).toBe("low");
       expect(mapThinkingLevelToAgyEffort("medium")).toBe("medium");
       expect(mapThinkingLevelToAgyEffort("adaptive")).toBe("medium");
       expect(mapThinkingLevelToAgyEffort("high")).toBe("high");
-      expect(mapThinkingLevelToAgyEffort("xhigh")).toBe("high");
-      expect(mapThinkingLevelToAgyEffort("max")).toBe("high");
+      expect(mapThinkingLevelToAgyEffort("xhigh")).toBe("xhigh");
+      expect(mapThinkingLevelToAgyEffort("max")).toBe("max");
+    });
+
+    it("clamps levels a family does not offer, ties downward", () => {
+      // gemini-4-hydrogen offers low…xhigh (static fallback / agy 1.5.30).
+      expect(clampEffortForModel("gemini-4-hydrogen", "none")).toBe("low");
+      expect(clampEffortForModel("gemini-4-hydrogen", "xhigh")).toBe("xhigh");
+      expect(clampEffortForModel("gemini-4-hydrogen", "max")).toBe("xhigh");
+      // Unknown families assume the classic three levels.
+      expect(clampEffortForModel("gemini-9-unknown", "max")).toBe("high");
     });
 
     it("returns undefined for missing or unrecognized levels", () => {
@@ -567,51 +572,61 @@ describe("google-antigravity-cli CLI backend", () => {
     });
   });
 
-  it("forwards ANTIGRAVITY_USER_DATA_DIR and clears raw Google API credentials", async () => {
+  it("clears raw Google API credentials and tells the wrapper whether to expose tools", async () => {
     const backend = buildGoogleAntigravityCliBackend("google-antigravity-cli", {
-      ANTIGRAVITY_USER_DATA_DIR: " /tmp/antigravity-profile ",
       GEMINI_API_KEY: "secret",
     });
 
     const prepared = await backend.prepareExecution?.({
       workspaceDir: "/tmp/workspace",
       provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-      modelId: "gemini-3.7-flash",
+      modelId: "gemini-4-hydrogen",
     });
 
-    expect(prepared).toEqual(
-      expect.objectContaining({
-        env: {
-          ANTIGRAVITY_USER_DATA_DIR: "/tmp/antigravity-profile",
-          // Propagated so the strip-wrapper can decide whether to bridge
-          // openclaw's MCP tools into agy's ~/.gemini/config/mcp_config.json.
-          OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: "true",
-        },
-        clearEnv: [
-          "OPENCLAW_ANTIGRAVITY_EXACT_TOOL_CAP",
-          "GEMINI_API_KEY",
-          "GOOGLE_API_KEY",
-          "GOOGLE_APPLICATION_CREDENTIALS",
-          "GOOGLE_CLOUD_PROJECT",
-          "GOOGLE_CLOUD_PROJECT_ID",
-        ],
-      }),
-    );
+    expect(prepared).toEqual({
+      env: { OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: "true" },
+      clearEnv: [
+        "OPENCLAW_ANTIGRAVITY_EXACT_TOOL_CAP",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_PROJECT_ID",
+      ],
+    });
   });
 
-  it("does not bind a capped run's fresh conversation into the user session", async () => {
+  it("acknowledges a cap and hands it to the wrapper through the environment", async () => {
     const backend = buildGoogleAntigravityCliBackend("google-antigravity-cli", {});
     const prepared = await backend.prepareExecution!({
       workspaceDir: "/tmp/workspace",
       provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-      modelId: "gemini-3.7-flash",
+      modelId: "gemini-4-hydrogen",
       toolAvailability: { native: [], openClaw: ["read"] },
     } as any) as any;
 
     expect(prepared.toolAvailabilityEnforced).toBe(true);
-    await expect(
-      prepared.captureSessionId({ cwd: "/path-that-must-not-be-read" }),
-    ).resolves.toBeUndefined();
+    expect(JSON.parse(prepared.env.OPENCLAW_ANTIGRAVITY_EXACT_TOOL_CAP)).toEqual({
+      native: [],
+      openClaw: ["read"],
+    });
+    expect(prepared.clearEnv).not.toContain("OPENCLAW_ANTIGRAVITY_EXACT_TOOL_CAP");
+  });
+
+  it("reports headless permission denials instead of an empty reply", () => {
+    const line = JSON.stringify({
+      event: "result",
+      result: {
+        conversation_id: "f28f3ea9-54af-4876-97f0-9be65c8855a8",
+        status: "SUCCESS",
+        response: "",
+        denied_actions: [{ action: "command", display_name: "Bash" }],
+      },
+    });
+    const parsed = parseGoogleAntigravityJsonlEvent(line) as { kind: string; errorText?: string };
+    expect(parsed.kind).toBe("result");
+    expect(parsed.errorText).toContain("Bash (command)");
+    expect(parsed.errorText).toContain("permissionMode");
   });
 
   it("fails closed instead of acknowledging an overridden exact-cap command", async () => {
@@ -810,7 +825,7 @@ describe("resolveGoogleAntigravityExecutionArgs — resume guard integration", (
   });
   afterEach(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
-  it("drops --conversation when the bound db exceeds the configured cap", () => {
+  it("keeps resuming large conversations by default (agy 1.5 compacts its own context)", () => {
     fs.writeFileSync(
       path.join(dataDir, "conversations", "huge.db"),
       Buffer.alloc(3_000_000),
@@ -821,6 +836,30 @@ describe("resolveGoogleAntigravityExecutionArgs — resume guard integration", (
         modelId: "gemini-3.7-flash",
         provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
         config: {},
+      } as any,
+      { dataDir },
+    );
+    expect(out).toContain("--conversation");
+    expect(out).toContain("huge");
+  });
+
+  it("drops --conversation when the bound db exceeds an explicitly configured cap", () => {
+    fs.writeFileSync(
+      path.join(dataDir, "conversations", "huge.db"),
+      Buffer.alloc(3_000_000),
+    );
+    const out = resolveGoogleAntigravityExecutionArgs(
+      {
+        baseArgs: ["--conversation", "huge", "--print", "hi"],
+        modelId: "gemini-3.7-flash",
+        provider: GOOGLE_ANTIGRAVITY_PROVIDER_ID,
+        config: {
+          plugins: {
+            entries: {
+              [GOOGLE_ANTIGRAVITY_PROVIDER_ID]: { config: { maxResumeDbBytes: 2_000_000 } },
+            },
+          },
+        },
       } as any,
       { dataDir },
     );

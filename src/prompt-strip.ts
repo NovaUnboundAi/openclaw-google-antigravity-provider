@@ -1,35 +1,24 @@
-// Removes the `⟦openclaw:ctx⟧`-tagged channel-context blocks that OpenClaw
-// prepends to every CLI turn.
+// Removes duplicated chat-history blocks from resumed agy turns.
 //
-// Why this exists at all: OpenClaw's cli-runner composes each turn's prompt
-// after all before_prompt_build hooks have run
-// (src/agents/cli-runner/prepare.ts:1856 — `preparedPrompt =
-// renderCurrentPrompt(preparedPrompt, preferResumableText)`), and that call
-// stitches the channel-provided context onto the front of the user's text.
-// For a CLI backend with native session persistence (`sessionMode: "existing"`,
-// resuming via `agy --conversation <id>`), that block duplicates history agy
-// already keeps in its per-conversation SQLite — the same content is stored
-// twice per turn, so the context window explodes (observed 942 % of the 1M
-// window in a single Telegram session).
+// OpenClaw prepends channel context to CLI turns. Most of it is per-turn
+// metadata the model needs every time (`Conversation info` carries the sender
+// in group chats; `Active goal` is a live instruction), so it is left alone.
+// The history blocks are different: on a resumed `agy --conversation <id>`
+// turn agy already holds the earlier exchange in its own conversation store,
+// and re-sending the history compounds every turn (observed 942 % of a 1M
+// window in one Telegram session).
 //
-// The channel context blocks are recognisable: each one starts with a
-// specific label followed by the literal marker `⟦openclaw:ctx⟧`, and the
-// Active goal block is appended by the same code path. Strip those three
-// sections and hand the trimmed prompt to agy. If the marker isn't present
-// (side channels, direct API calls) the input passes through unchanged.
+// OpenClaw 2026.12 omits these same blocks itself for resumable room events
+// (RESUMABLE_ROOM_CONTEXT_OMITTED_PREFIXES); this covers the remaining paths.
+// Only blocks whose header line carries OpenClaw's `⟦openclaw:ctx⟧` marker are
+// touched, and only when the argv resumes a conversation: a fresh agy
+// conversation has no history and keeps the full prompt.
 
-// Every openclaw:ctx block starts with one of these labels — the current
-// full set as of openclaw 2026.8.x. Kept sorted by prefix length descending
-// so overlapping prefixes don't shadow each other.
-const CONTEXT_BLOCK_LABELS: readonly string[] = [
+const HISTORY_BLOCK_LABELS: readonly string[] = [
   "Conversation context (chronological, selected for current message):",
-  "Conversation info:",
+  "Chat history since last reply:",
+  "Recent chat history:",
 ];
-
-// The Active goal section is a separate block that arrives with the same
-// channel context, no ctx marker of its own. Anchored to the start of a line
-// so it doesn't match "Active goal" mentions inside a user message.
-const ACTIVE_GOAL_ANCHOR = /(^|\n)Active goal:\s/;
 
 const CTX_MARKER = "⟦openclaw:ctx⟧";
 
@@ -38,6 +27,29 @@ const CTX_MARKER = "⟦openclaw:ctx⟧";
 // after the terminator (so the caller can slice `[start, end)`), or the
 // text length when no terminator exists (last block in the prompt).
 function findBlockEnd(text: string, start: number): number {
+  const fenced = findBlockEndRespectingFences(text, start);
+  // An unclosed code fence would swallow everything after it, including the
+  // user's message. Fall back to the first paragraph break in that case.
+  if (fenced === text.length && hasUnclosedFence(text.slice(start))) {
+    const plain = /\n[ \t]*\r?\n/.exec(text.slice(start));
+    if (plain) {
+      let end = start + plain.index + plain[0].length;
+      while (end < text.length && (text[end] === "\n" || text[end] === "\r")) end += 1;
+      return end;
+    }
+  }
+  return fenced;
+}
+
+function hasUnclosedFence(text: string): boolean {
+  let open = false;
+  for (const line of text.split("\n")) {
+    if (line.trimStart().startsWith("```")) open = !open;
+  }
+  return open;
+}
+
+function findBlockEndRespectingFences(text: string, start: number): number {
   // Scan line-by-line; a paragraph break (double newline) ends the block.
   let cursor = start;
   let inCodeFence = false;
@@ -70,7 +82,7 @@ function findBlockEnd(text: string, start: number): number {
 
 function stripLabelBlocks(text: string): string {
   let result = text;
-  for (const label of CONTEXT_BLOCK_LABELS) {
+  for (const label of HISTORY_BLOCK_LABELS) {
     // Only strip when the label is followed by the openclaw ctx marker; any
     // other paragraph starting with the same label (from a user pasting a
     // legitimate reply) stays.
@@ -100,25 +112,13 @@ function stripLabelBlocks(text: string): string {
   return result;
 }
 
-function stripActiveGoal(text: string): string {
-  const match = ACTIVE_GOAL_ANCHOR.exec(text);
-  if (!match) return text;
-  const anchor = match.index + (match[1]?.length ?? 0);
-  const end = findBlockEnd(text, anchor);
-  return (text.slice(0, anchor) + text.slice(end)).replace(/[ \t]+\n/g, "\n").trimEnd();
-}
-
-// Strip the OpenClaw-injected channel-context sections from a `--print`
-// prompt while leaving the user's own text and any other markdown intact.
-// Idempotent — running twice on the same input yields the same output.
+// Strip OpenClaw's duplicated history blocks from a prompt while leaving the
+// user's own text, metadata, and goals intact. Idempotent.
 export function stripOpenClawChannelContext(prompt: string): string {
   if (typeof prompt !== "string" || prompt.length === 0) return prompt;
-  if (!prompt.includes(CTX_MARKER) && !ACTIVE_GOAL_ANCHOR.test(prompt)) return prompt;
-  let out = stripLabelBlocks(prompt);
-  out = stripActiveGoal(out);
-  // Collapse runs of blank lines that might survive removal (up to two).
-  out = out.replace(/\n{3,}/g, "\n\n");
-  return out.trim();
+  if (!prompt.includes(CTX_MARKER)) return prompt;
+  const out = stripLabelBlocks(prompt).replace(/\n{3,}/g, "\n\n");
+  return out === prompt ? prompt : out.trim();
 }
 
 // Returns the index and value of the `--print` (or `-p`, `--prompt`) argument
@@ -137,9 +137,19 @@ export function findPrintArg(
   return undefined;
 }
 
+// True when the argv resumes an existing agy conversation.
+export function isResumeArgv(args: readonly string[]): boolean {
+  return args.some(
+    (arg) =>
+      arg === "--conversation" || arg === "--resume" || arg === "-r" ||
+      arg.startsWith("--conversation=") || arg.startsWith("--resume="),
+  );
+}
+
 // Returns a new argv with the `--print` value replaced by its stripped form.
-// If the argv doesn't contain a `--print` value, returns the input unchanged.
+// Fresh conversations and argv without a `--print` value pass unchanged.
 export function stripArgvChannelContext(args: readonly string[]): string[] {
+  if (!isResumeArgv(args)) return [...args];
   const target = findPrintArg(args);
   if (!target) return [...args];
   const stripped = stripOpenClawChannelContext(target.value);

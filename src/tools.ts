@@ -86,10 +86,10 @@ function summariseSummary(row: AntigravityConversationSummary) {
   };
 }
 
-// Matches openclaw's approach: `list` and `read` are safe for any
-// requester (they only read agy's own state); `reset_binding` mutates
-// on-disk state and is owner-only. Returning [] from the factory
-// suppresses registration for that context.
+// All three are owner-only. agy's store holds every conversation of the
+// local user, including ones started outside OpenClaw, so listing or reading
+// it is as sensitive as `reset_binding`'s write. Returning [] from the
+// factory hides the tools from other senders entirely.
 function isOwner(ctx: OpenClawPluginToolContext): boolean {
   return ctx.senderIsOwner === true;
 }
@@ -98,6 +98,7 @@ export function createAntigravityTools(
   ctx: OpenClawPluginToolContext,
   env: NodeJS.ProcessEnv = process.env,
 ): AnyAgentTool[] {
+  if (!isOwner(ctx)) return [];
   const dataDir = resolveAntigravityDataDir(env);
 
   const listTool: AnyAgentTool = {
@@ -159,7 +160,7 @@ export function createAntigravityTools(
     name: "antigravity_reset_binding",
     label: "Antigravity Reset Binding",
     description:
-      "Force agy to start a fresh conversation on its next turn by backing up (renaming) the on-disk SQLite for the named conversation. The catch-up hook re-seeds the recent openclaw transcript, so the user-visible chat continues without a break. The backup keeps the old state recoverable.",
+      "Force agy to start a fresh conversation on its next turn by backing up (renaming) the on-disk SQLite for the named conversation. agy loses its own history of that chat; OpenClaw's transcript is unaffected. The backup keeps the old state recoverable.",
     parameters: ResetParams,
     execute: async (_id, rawParams) => {
       if (!isOwner(ctx)) {

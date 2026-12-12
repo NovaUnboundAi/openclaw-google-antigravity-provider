@@ -2,65 +2,58 @@ import { spawn } from "node:child_process";
 
 export type ModelInputModality = "text" | "image";
 
+// Every effort level agy 1.5 accepts on `--effort`. Older CLIs only knew
+// low/medium/high; the extra levels are only ever sent when `agy models`
+// advertised them for the selected family.
+export const AGY_EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+export type AgyEffort = (typeof AGY_EFFORT_LEVELS)[number];
+
+export function isAgyEffort(value: unknown): value is AgyEffort {
+  return typeof value === "string" && (AGY_EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
 export type AntigravityModel = {
   readonly id: string;
   readonly name: string;
   readonly reasoning: boolean;
   readonly contextWindow: number;
   readonly input: readonly ModelInputModality[];
+  // Effort levels agy lists for a collapsed family, in ascending order.
+  // Undefined for ids that carry no effort choice (Claude, GPT-OSS).
+  readonly efforts?: readonly AgyEffort[];
 };
 
 // Baseline list registered when `agy models` cannot be reached (agy missing,
-// user not signed in, tests, or offline). Deliberately small: enough for the
-// plugin to expose *something* usable, without pretending to know the full
-// live catalog.
+// user not signed in, tests, or offline). Deliberately small: it only has to
+// make the provider usable until the live catalog arrives. Which models an
+// account really gets depends on its plan, so the live list always wins.
 export const STATIC_MODEL_FALLBACK: readonly AntigravityModel[] = [
-  // Gemini families are exposed as one entry each; effort routes through
-  // openclaw's thinking-level slider → `agy --effort <low|medium|high>`.
   {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
+    id: "gemini-4-hydrogen",
+    name: "Gemini 4 Hydrogen",
     reasoning: true,
     contextWindow: 1_000_000,
     input: ["text", "image"],
-  },
-  // Non-Gemini families come as a single ID from agy so nothing to collapse.
-  {
-    id: "claude-sonnet-4-6",
-    name: "Claude Sonnet 4.6 (Thinking)",
-    reasoning: true,
-    contextWindow: 200_000,
-    input: ["text", "image"],
-  },
-  {
-    id: "claude-opus-4-6-thinking",
-    name: "Claude Opus 4.6 (Thinking)",
-    reasoning: true,
-    contextWindow: 200_000,
-    input: ["text", "image"],
-  },
-  {
-    id: "gpt-oss-120b-medium",
-    name: "GPT-OSS 120B (Medium)",
-    reasoning: true,
-    contextWindow: 128_000,
-    input: ["text"],
+    efforts: ["low", "medium", "high", "xhigh"],
   },
 ];
 
-// Gemini rows in `agy models` come as three effort-baked IDs per family
-// (`gemini-3.8-flash-high`, `-medium`, `-low`). Collapse them to the base
-// family ID so the openclaw picker shows one row per family and the
+// Gemini rows in `agy models` come as one effort-baked id per level
+// (`gemini-4-hydrogen-low` … `gemini-4-hydrogen-xhigh`). Collapse them to the
+// base family id so the openclaw picker shows one row per family and the
 // thinking-level slider drives `--effort` at execution time.
-const GEMINI_EFFORT_SUFFIX = /-(?:high|medium|low)$/;
+export const GEMINI_EFFORT_SUFFIX = /-(none|low|medium|high|xhigh|max)$/;
+const EFFORT_LABEL_SUFFIX = /\s*\((?:none|low|medium|high|xhigh|max)\)\s*$/i;
 
-function stripGeminiEffortSuffix(id: string): string {
-  if (!id.startsWith("gemini-")) return id;
-  return id.replace(GEMINI_EFFORT_SUFFIX, "");
+function splitGeminiEffort(id: string): { base: string; effort?: AgyEffort } {
+  if (!id.startsWith("gemini-")) return { base: id };
+  const match = GEMINI_EFFORT_SUFFIX.exec(id);
+  if (!match) return { base: id };
+  return { base: id.slice(0, match.index), effort: match[1] as AgyEffort };
 }
 
 function humanizeBaseId(id: string): string {
-  // `gemini-3.8-flash` → `Gemini 3.8 Flash`
+  // `gemini-4-hydrogen` → `Gemini 4 Hydrogen`
   return id
     .split("-")
     .map((seg) => (seg.length ? seg[0]!.toUpperCase() + seg.slice(1) : seg))
@@ -81,10 +74,10 @@ export function deriveContextWindow(id: string): number {
 
 export function deriveReasoning(id: string, name = ""): boolean {
   // Every currently exposed agy model is reasoning-capable — either via an
-  // explicit effort suffix (-high/-medium/-low) after collapse, a Thinking
+  // explicit effort suffix (-low … -max) after collapse, a Thinking
   // variant, or a bare Gemini family (whose effort now flows through the
   // slider → `agy --effort`).
-  if (/-(?:high|medium|low)$/.test(id)) return true;
+  if (GEMINI_EFFORT_SUFFIX.test(id)) return true;
   if (/thinking/i.test(id) || /thinking/i.test(name)) return true;
   if (id.startsWith("gemini-")) return true;
   return false;
@@ -114,8 +107,8 @@ export function deriveModelMetadata(
 }
 
 export function parseAgyModelsOutput(text: string): AntigravityModel[] {
-  const models: AntigravityModel[] = [];
-  const seen = new Set<string>();
+  type Row = { id: string; name: string; efforts: AgyEffort[] };
+  const rows = new Map<string, Row>();
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trimEnd();
     if (!line) continue;
@@ -125,28 +118,38 @@ export function parseAgyModelsOutput(text: string): AntigravityModel[] {
     const rawName = line.slice(tab + 1).trim();
     if (!rawId || /\s/.test(rawId) || !rawName) continue;
 
-    const collapsedId = stripGeminiEffortSuffix(rawId);
-    if (seen.has(collapsedId)) continue;
-    seen.add(collapsedId);
-
-    // Collapsed rows lose the effort qualifier from the label, e.g.
-    // "Gemini 3.8 Flash (High)" → "Gemini 3.8 Flash". Non-Gemini rows keep
-    // their original label untouched.
-    const displayName =
-      collapsedId !== rawId
-        ? rawName.replace(/\s*\((?:High|Medium|Low)\)\s*$/i, "").trim() ||
-          humanizeBaseId(collapsedId)
+    const { base, effort } = splitGeminiEffort(rawId);
+    let row = rows.get(base);
+    if (!row) {
+      // Collapsed rows lose the effort qualifier from the label, e.g.
+      // "Gemini 4 Hydrogen (XHigh)" → "Gemini 4 Hydrogen". Other rows keep
+      // their original label untouched.
+      const name = effort
+        ? rawName.replace(EFFORT_LABEL_SUFFIX, "").trim() || humanizeBaseId(base)
         : rawName;
-
-    models.push({
-      id: collapsedId,
-      name: displayName,
-      reasoning: deriveReasoning(collapsedId, displayName),
-      contextWindow: deriveContextWindow(collapsedId),
-      input: deriveInput(collapsedId),
-    });
+      row = { id: base, name, efforts: [] };
+      rows.set(base, row);
+    }
+    if (effort && !row.efforts.includes(effort)) row.efforts.push(effort);
   }
-  return models;
+  return [...rows.values()].map((row) => {
+    const efforts = AGY_EFFORT_LEVELS.filter((level) => row.efforts.includes(level));
+    return {
+      id: row.id,
+      name: row.name,
+      reasoning: deriveReasoning(row.id, row.name),
+      contextWindow: deriveContextWindow(row.id),
+      input: deriveInput(row.id),
+      ...(efforts.length > 0 ? { efforts } : {}),
+    };
+  });
+}
+
+// Effort levels the most recent catalog advertised for a collapsed family, or
+// undefined when the family is unknown (no live list yet, or a non-Gemini id).
+export function knownEffortsForModel(modelId: string): readonly AgyEffort[] | undefined {
+  const models = cache?.models ?? STATIC_MODEL_FALLBACK;
+  return models.find((model) => model.id === modelId)?.efforts;
 }
 
 export type AgyModelsResult = {

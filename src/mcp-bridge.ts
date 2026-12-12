@@ -1,25 +1,21 @@
-// Bridges OpenClaw's tools into agy over MCP.
+// Translates OpenClaw's MCP server definitions into agy's schema.
 //
-// OpenClaw runs a loopback HTTP MCP server exposing its own tools and hands the
-// CLI child a bearer token:
+// OpenClaw runs a loopback HTTP MCP server exposing its own tools and, in the
+// `gemini-system-settings` bundle mode, materialises it into a settings file
+// with `${OPENCLAW_MCP_TOKEN}` already resolved to a literal (agy performs no
+// placeholder expansion):
 //
 //   { mcpServers: { openclaw: { type: "http",
 //       url: "http://127.0.0.1:<port>/mcp", alwaysLoad: true,
-//       headers: { Authorization: "Bearer ${OPENCLAW_MCP_TOKEN}" } } } }
+//       headers: { Authorization: "Bearer <token>" } } } }
 //
-// claude-cli receives that as `--mcp-config <file>` and gemini-cli through
-// `GEMINI_CLI_SYSTEM_SETTINGS_PATH`. agy has neither: verified against agy
-// 1.0.14, it reads MCP servers *only* from the HOME-level
-// ~/.gemini/config/mcp_config.json. Project-local `.agents/mcp_config.json` is
-// discovered and then silently ignored (google-antigravity/antigravity-cli#60),
-// and there is no flag or environment variable to redirect the path per run.
+// src/run-config.ts writes the translated servers into a private per-run
+// `.agents/mcp_config.json` that agy loads through `--add-dir`.
 //
-// So this module takes the config openclaw already materialised for the
-// `gemini-system-settings` mode — chosen because that mode injects no CLI args
-// and resolves `${OPENCLAW_MCP_TOKEN}` to a literal before writing, which agy
-// needs since it performs no placeholder expansion of its own — translates it
-// into agy's schema, and merges it into the HOME-level file under a reserved
-// key prefix. Entries are removed again when the run finishes.
+// Plugin versions up to 0.3.x merged these servers into the user's
+// HOME-level ~/.gemini/config/mcp_config.json under the `openclaw__` prefix.
+// `removeLegacyBridgeEntries` cleans up whatever a crashed run of those
+// versions left behind, and never rewrites a file it cannot parse.
 
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -72,10 +68,11 @@ export function translateServerToAgy(
   return out;
 }
 
-// Reads openclaw's materialised settings file and returns the agy-shaped,
-// prefix-namespaced servers to inject.
+// Reads openclaw's materialised settings and returns the agy-shaped servers,
+// each name prefixed with `prefix` (empty for the private per-run config).
 export function buildInjectedServers(
   settings: unknown,
+  prefix: string = OPENCLAW_MCP_SERVER_PREFIX,
 ): Record<string, Record<string, unknown>> {
   if (!settings || typeof settings !== "object") return {};
   const servers = (settings as { mcpServers?: unknown }).mcpServers;
@@ -83,7 +80,7 @@ export function buildInjectedServers(
   const out: Record<string, Record<string, unknown>> = {};
   for (const [name, server] of Object.entries(servers as Record<string, unknown>)) {
     const translated = translateServerToAgy(server);
-    if (translated) out[`${OPENCLAW_MCP_SERVER_PREFIX}${name}`] = translated;
+    if (translated) out[`${prefix}${name}`] = translated;
   }
   return out;
 }
@@ -149,76 +146,22 @@ const defaultIo: McpBridgeIo = {
   },
 };
 
-async function readJson(io: McpBridgeIo, filePath: string): Promise<unknown> {
-  let raw: string;
+// Removes `openclaw__*` entries an older plugin version left in the user's
+// HOME-level agy config. Returns the number removed. A file that is missing,
+// unreadable, or not strict JSON (agy itself accepts comments and trailing
+// commas) is left exactly as it is.
+export async function removeLegacyBridgeEntries(
+  agyConfigPath: string,
+  io: McpBridgeIo = defaultIo,
+): Promise<number> {
+  let parsed: unknown;
   try {
-    raw = await io.readFile(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[google-antigravity-cli] mcp-bridge: read failed for ${filePath}: ${
-        (error as Error).message
-      } — treating as empty`,
-    );
-    return {};
+    parsed = JSON.parse(await io.readFile(agyConfigPath));
+  } catch {
+    return 0;
   }
-  try {
-    return JSON.parse(raw);
-  } catch (error) {
-    // Malformed JSON in a settings file we wrote ourselves usually means a
-    // concurrent overlapping run left it half-baked. Log so it's obvious in
-    // `openclaw gateway logs` — the alternative (silent empty) is what
-    // caused the "MCP bridge quietly disabled" audit finding.
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[google-antigravity-cli] mcp-bridge: ignoring malformed JSON at ${filePath}: ${
-        (error as Error).message
-      }`,
-    );
-    return {};
-  }
-}
-
-export type ApplyMcpBridgeParams = {
-  /** openclaw's materialised settings file (GEMINI_CLI_SYSTEM_SETTINGS_PATH). */
-  readonly settingsPath: string;
-  readonly agyConfigPath: string;
-  readonly io?: McpBridgeIo;
-};
-
-export type McpBridgeResult = {
-  readonly injected: number;
-  readonly cleanup: () => Promise<void>;
-};
-
-// Merges openclaw's MCP servers into agy's HOME-level config and returns a
-// cleanup that removes them again. Returns undefined when there is nothing to
-// inject, so callers can skip registering a cleanup.
-export async function applyOpenClawMcpBridge(
-  params: ApplyMcpBridgeParams,
-): Promise<McpBridgeResult | undefined> {
-  const io = params.io ?? defaultIo;
-  const injected = buildInjectedServers(await readJson(io, params.settingsPath));
-  if (Object.keys(injected).length === 0) return undefined;
-
-  await io.mkdir(path.dirname(params.agyConfigPath));
-  const existing = await readJson(io, params.agyConfigPath);
-  await io.writeFile(
-    params.agyConfigPath,
-    `${JSON.stringify(mergeAgyMcpServers(existing, injected), null, 2)}\n`,
-  );
-
-  return {
-    injected: Object.keys(injected).length,
-    cleanup: async () => {
-      // Re-read rather than reusing `existing`: the user may have edited the
-      // file during the run, and only the owned entries should disappear.
-      const current = await readJson(io, params.agyConfigPath);
-      await io.writeFile(
-        params.agyConfigPath,
-        `${JSON.stringify(stripOwnedServers(current), null, 2)}\n`,
-      );
-    },
-  };
+  const owned = countOwnedServers(parsed);
+  if (owned === 0) return 0;
+  await io.writeFile(agyConfigPath, `${JSON.stringify(stripOwnedServers(parsed), null, 2)}\n`);
+  return owned;
 }

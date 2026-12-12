@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyOpenClawMcpBridge,
   buildInjectedServers,
   countOwnedServers,
   mergeAgyMcpServers,
   OPENCLAW_MCP_SERVER_PREFIX,
+  removeLegacyBridgeEntries,
   resolveAgyMcpConfigPath,
   stripOwnedServers,
   translateServerToAgy,
@@ -33,9 +33,7 @@ function memoryIo(files: Record<string, string>): McpBridgeIo {
 }
 
 describe("resolveAgyMcpConfigPath", () => {
-  it("points at agy's HOME-level config, the only one it loads", () => {
-    // Project-local .agents/mcp_config.json is discovered then ignored
-    // (antigravity-cli#60), verified still true on agy 1.0.14.
+  it("points at agy's HOME-level config, where old plugin versions wrote", () => {
     expect(resolveAgyMcpConfigPath({ HOME: "/home/x" })).toBe(
       "/home/x/.gemini/config/mcp_config.json",
     );
@@ -78,6 +76,11 @@ describe("buildInjectedServers", () => {
   it("namespaces every injected server under the reserved prefix", () => {
     const out = buildInjectedServers({ mcpServers: { openclaw: LOOPBACK } });
     expect(Object.keys(out)).toEqual([`${OPENCLAW_MCP_SERVER_PREFIX}openclaw`]);
+  });
+
+  it("leaves names unprefixed for the private per-run config", () => {
+    const out = buildInjectedServers({ mcpServers: { openclaw: LOOPBACK } }, "");
+    expect(Object.keys(out)).toEqual(["openclaw"]);
   });
 
   it("returns nothing for empty or malformed settings", () => {
@@ -130,94 +133,38 @@ describe("mergeAgyMcpServers", () => {
   });
 });
 
-describe("applyOpenClawMcpBridge", () => {
-  const settingsPath = "/tmp/openclaw-settings.json";
-  const agyPath = "/home/x/.gemini/config/mcp_config.json";
+describe("removeLegacyBridgeEntries", () => {
+  const AGY = "/home/x/.gemini/config/mcp_config.json";
 
-  it("injects openclaw's servers then removes them on cleanup", async () => {
+  it("removes entries an older plugin version left behind and keeps the user's", async () => {
     const files: Record<string, string> = {
-      [settingsPath]: JSON.stringify({ mcpServers: { openclaw: LOOPBACK } }),
-      [agyPath]: JSON.stringify({ mcpServers: { mine: { command: "my-server" } } }),
+      [AGY]: JSON.stringify({
+        mcpServers: {
+          mine: { command: "my-server" },
+          [`${OPENCLAW_MCP_SERVER_PREFIX}openclaw`]: { serverUrl: "http://127.0.0.1:1/mcp" },
+        },
+      }),
     };
-    const io = memoryIo(files);
-
-    const result = await applyOpenClawMcpBridge({ settingsPath, agyConfigPath: agyPath, io });
-    expect(result?.injected).toBe(1);
-
-    const during = JSON.parse(files[agyPath]!);
-    expect(during.mcpServers[`${OPENCLAW_MCP_SERVER_PREFIX}openclaw`].serverUrl).toBe(
-      "http://127.0.0.1:8931/mcp",
-    );
-    expect(during.mcpServers.mine).toEqual({ command: "my-server" });
-
-    await result!.cleanup();
-    const after = JSON.parse(files[agyPath]!);
-    expect(after.mcpServers).toEqual({ mine: { command: "my-server" } });
+    await expect(removeLegacyBridgeEntries(AGY, memoryIo(files))).resolves.toBe(1);
+    expect(JSON.parse(files[AGY]!)).toEqual({ mcpServers: { mine: { command: "my-server" } } });
   });
 
-  it("keeps user edits made during the run and only removes its own entries", async () => {
-    const files: Record<string, string> = {
-      [settingsPath]: JSON.stringify({ mcpServers: { openclaw: LOOPBACK } }),
-      [agyPath]: JSON.stringify({ mcpServers: {} }),
-    };
-    const io = memoryIo(files);
-    const result = await applyOpenClawMcpBridge({ settingsPath, agyConfigPath: agyPath, io });
-
-    // User adds a server while the turn is running.
-    const mid = JSON.parse(files[agyPath]!);
-    mid.mcpServers.addedLater = { command: "later" };
-    files[agyPath] = JSON.stringify(mid);
-
-    await result!.cleanup();
-    expect(JSON.parse(files[agyPath]!).mcpServers).toEqual({ addedLater: { command: "later" } });
+  it("does not rewrite a file without leftovers", async () => {
+    const original = JSON.stringify({ mcpServers: { mine: { command: "x" } } });
+    const files: Record<string, string> = { [AGY]: original };
+    await expect(removeLegacyBridgeEntries(AGY, memoryIo(files))).resolves.toBe(0);
+    expect(files[AGY]).toBe(original);
   });
 
-  it("creates the config when agy has none yet", async () => {
-    const files: Record<string, string> = {
-      [settingsPath]: JSON.stringify({ mcpServers: { openclaw: LOOPBACK } }),
-    };
-    const io = memoryIo(files);
-    const result = await applyOpenClawMcpBridge({ settingsPath, agyConfigPath: agyPath, io });
-    expect(result?.injected).toBe(1);
-    expect(countOwnedServers(JSON.parse(files[agyPath]!))).toBe(1);
+  it("never touches a file it cannot parse strictly (agy accepts comments)", async () => {
+    const original = `{\n  // my servers\n  "mcpServers": { "${OPENCLAW_MCP_SERVER_PREFIX}openclaw": {}, },\n}`;
+    const files: Record<string, string> = { [AGY]: original };
+    await expect(removeLegacyBridgeEntries(AGY, memoryIo(files))).resolves.toBe(0);
+    expect(files[AGY]).toBe(original);
   });
 
-  it("does nothing when openclaw materialised no servers", async () => {
-    const io = memoryIo({ [settingsPath]: JSON.stringify({ mcpServers: {} }) });
-    expect(
-      await applyOpenClawMcpBridge({ settingsPath, agyConfigPath: agyPath, io }),
-    ).toBeUndefined();
-  });
-
-  it("does nothing when the settings file is missing or unreadable", async () => {
-    const io = memoryIo({});
-    expect(
-      await applyOpenClawMcpBridge({ settingsPath, agyConfigPath: agyPath, io }),
-    ).toBeUndefined();
-  });
-
-  it("treats a malformed settings file as empty (logs a warning, no crash)", async () => {
-    // Previously JSON.parse threw and the caller silently returned `{}`
-    // with no logging — the audit called it out as "MCP bridge quietly
-    // disabled". We now warn and still return an empty bridge so the
-    // rest of the turn continues.
-    const io = memoryIo({ [settingsPath]: '{"mcpServers":{"a":' });
-    const warns: string[] = [];
-    const original = console.warn;
-    console.warn = (msg: unknown) => {
-      warns.push(String(msg));
-    };
-    try {
-      const result = await applyOpenClawMcpBridge({
-        settingsPath,
-        agyConfigPath: agyPath,
-        io,
-      });
-      expect(result).toBeUndefined();
-      expect(warns.some((w) => w.includes("malformed JSON"))).toBe(true);
-    } finally {
-      console.warn = original;
-    }
+  it("is a no-op when the file is missing", async () => {
+    await expect(removeLegacyBridgeEntries(AGY, memoryIo({}))).resolves.toBe(0);
   });
 });
 

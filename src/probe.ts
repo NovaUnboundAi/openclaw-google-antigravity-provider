@@ -38,10 +38,29 @@ export function runAgyHelp(command = "agy"): SpawnSyncReturns<string> {
   });
 }
 
+// `which agy` runs on every synthetic-auth resolution; installing or removing
+// agy is rare, so a short cache avoids spawning a process per request.
+const PROBE_CACHE_TTL_MS = 60_000;
+let cachedProbe: { result: AgyProbeResult; expiresAt: number } | undefined;
+
+export function clearAgyProbeCache(): void {
+  cachedProbe = undefined;
+}
+
 export function probeAgy(
-  runner: () => SpawnSyncReturns<string> = () => runAgyExistsCheck(),
+  runner?: () => SpawnSyncReturns<string>,
+  now: () => number = Date.now,
 ): AgyProbeResult {
-  const result = runner();
+  if (!runner) {
+    if (cachedProbe && cachedProbe.expiresAt > now()) return cachedProbe.result;
+    const result = evaluateProbe(runAgyExistsCheck());
+    cachedProbe = { result, expiresAt: now() + PROBE_CACHE_TTL_MS };
+    return result;
+  }
+  return evaluateProbe(runner());
+}
+
+function evaluateProbe(result: SpawnSyncReturns<string>): AgyProbeResult {
   if (result.error) {
     return {
       ok: false,
@@ -79,7 +98,7 @@ export function probeAgy(
       ok: false,
       reason: stderr
         ? `agy not found on PATH (exit ${String(result.status)}): ${stderr}`
-        : `agy not found on PATH (exit ${String(result.status)}). Install from https://antigravity.google/download and sign in with \`agy\`.`,
+        : `agy not found on PATH (exit ${String(result.status)}). Install it from https://antigravity.google/docs/cli/install/ and sign in by running \`agy\` once.`,
     };
   }
   return { ok: true, helpText: stdout };

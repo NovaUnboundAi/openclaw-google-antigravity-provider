@@ -62,7 +62,7 @@ describe("buildGoogleAntigravityProvider", () => {
     expect(result?.configPatch?.agents?.defaults?.modelPolicy?.allow).toEqual(
       expect.arrayContaining([
         "openai/*",
-        `${GOOGLE_ANTIGRAVITY_PROVIDER_ID}/gemini-3.8-flash`,
+        `${GOOGLE_ANTIGRAVITY_PROVIDER_ID}/gemini-4-hydrogen`,
       ]),
     );
   });
@@ -126,9 +126,9 @@ describe("buildModelCatalogRows", () => {
     expect(rows.every((row) => row.kind === "text")).toBe(true);
     expect(rows.every((row) => row.provider === GOOGLE_ANTIGRAVITY_PROVIDER_ID)).toBe(true);
     expect(rows.every((row) => row.source === "static")).toBe(true);
-    const sonnet = rows.find((row) => row.model === "claude-sonnet-4-6");
-    expect(sonnet?.capabilities).toEqual(
-      expect.objectContaining({ reasoning: true, contextWindow: 200_000 }),
+    const hydrogen = rows.find((row) => row.model === "gemini-4-hydrogen");
+    expect(hydrogen?.capabilities).toEqual(
+      expect.objectContaining({ reasoning: true, contextWindow: 1_000_000 }),
     );
   });
 });
@@ -209,7 +209,7 @@ describe("plugin lifecycle registration", () => {
       "before_prompt_build",
       expect.any(Function),
       expect.objectContaining({
-        registrationId: "google-antigravity-cli:catch-up-and-workspace-context",
+        registrationId: "google-antigravity-cli:catch-up",
       }),
     );
   });

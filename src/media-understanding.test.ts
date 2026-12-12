@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildAntigravityMediaUnderstandingProvider,
@@ -21,17 +22,19 @@ describe("media-understanding helpers", () => {
     expect(_test.extForMime()).toBe(".bin");
   });
 
-  it("extractProse reassembles agy stream-json event lines into a single prose block", () => {
+  it("reads the reply and conversation id from agy 1.5 stream-json output", () => {
+    // Shape captured from agy 1.5.30.
     const stdout = [
-      '{"type":"text_start"}',
-      '{"type":"text_delta","delta":"Hello, "}',
-      '{"type":"text_delta","delta":"this is an image "}',
-      '{"type":"text_delta","delta":"of a red apple."}',
-      '{"type":"message_end"}',
+      '{"event":"init","conversation_id":"e2849b9e-688b-4597-be9a-50c21c9462c9","init":{"model":"gemini-4-hydrogen"}}',
+      '{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"A red "}}',
+      '{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"apple.\\n"}}',
+      '{"event":"result","result":{"conversation_id":"e2849b9e-688b-4597-be9a-50c21c9462c9","status":"SUCCESS","response":"A red apple.\\n"}}',
     ].join("\n");
-    expect(_test.extractProse(stdout)).toBe(
-      "Hello, \nthis is an image \nof a red apple.",
-    );
+    expect(_test.parseStreamJson(stdout)).toEqual({
+      text: "A red apple.",
+      conversationId: "e2849b9e-688b-4597-be9a-50c21c9462c9",
+    });
+    expect(_test.extractProse(stdout)).toBe("A red apple.");
   });
 
   it("extractProse falls through to plain-text stdout when agy runs in text mode", () => {
@@ -47,7 +50,7 @@ describe("buildAntigravityMediaUnderstandingProvider", () => {
     const provider = buildAntigravityMediaUnderstandingProvider();
     expect(provider.id).toBe("google-antigravity-cli");
     expect(provider.capabilities).toEqual(["image"]);
-    expect(provider.defaultModels?.image).toBe("gemini-3.8-flash");
+    expect(provider.defaultModels?.image).toBe("gemini-4-hydrogen");
     expect(typeof provider.describeImage).toBe("function");
     expect(typeof provider.describeImages).toBe("function");
   });
@@ -63,7 +66,13 @@ describe("buildAntigravityMediaUnderstandingProvider", () => {
       await expect(fs.readFile(imagePath!)).resolves.toEqual(Buffer.from("fake-png"));
       expect(options.args).toContain("--effort");
       expect(options.args[options.args.indexOf("--effort") + 1]).toBe("low");
-      return '{"type":"text_delta","delta":"A test image."}';
+      // Untrusted image: no auto-approval, only reads inside the staged dir.
+      expect(options.args).not.toContain("--dangerously-skip-permissions");
+      const settings = JSON.parse(options.args[options.args.indexOf("--settings") + 1]!);
+      expect(settings).toEqual({
+        permissions: { allow: [`read_file(${path.dirname(imagePath!)}/*)`] },
+      });
+      return '{"event":"result","result":{"conversation_id":"11111111-2222-3333-4444-555555555555","status":"SUCCESS","response":"A test image."}}';
     });
     const provider = buildAntigravityMediaUnderstandingProvider({ run: run as any });
     expect(provider.describeImage).toBeDefined();
@@ -81,6 +90,10 @@ describe("buildAntigravityMediaUnderstandingProvider", () => {
     } as any);
 
     expect(result).toEqual({ text: "A test image.", model: "gemini-3.7-flash" });
-    expect(run).toHaveBeenCalledOnce();
+    // The throwaway conversation is deleted afterwards.
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1]![0].args).toEqual([
+      "conversations", "clean", "--yes", "11111111-2222-3333-4444-555555555555",
+    ]);
   });
 });

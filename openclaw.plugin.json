@@ -1,7 +1,7 @@
 {
   "id": "google-antigravity-cli",
   "name": "Google Antigravity CLI",
-  "description": "Persistent agent turns and model routing through a local signed-in Google Antigravity agy CLI.",
+  "description": "Persistent agent turns, model routing, OpenClaw tools and image understanding through a local signed-in Google Antigravity agy CLI. Works with any account agy can sign in to.",
   "icon": "https://cdn.simpleicons.org/google",
   "activation": {
     "onStartup": false
@@ -27,10 +27,18 @@
     {
       "id": "google-antigravity-cli",
       "label": "Google Antigravity CLI",
-      "providerIds": ["google-antigravity-cli"],
-      "runtimeIds": ["google-antigravity-cli"],
-      "cliSessionKeys": ["google-antigravity-cli"],
-      "authProfilePrefixes": ["google-antigravity-cli:"]
+      "providerIds": [
+        "google-antigravity-cli"
+      ],
+      "runtimeIds": [
+        "google-antigravity-cli"
+      ],
+      "cliSessionKeys": [
+        "google-antigravity-cli"
+      ],
+      "authProfilePrefixes": [
+        "google-antigravity-cli:"
+      ]
     }
   ],
   "contracts": {
@@ -41,6 +49,9 @@
     ],
     "mediaUnderstandingProviders": [
       "google-antigravity-cli"
+    ],
+    "conversationAccess": [
+      "read"
     ]
   },
   "cliCommands": [
@@ -66,8 +77,10 @@
     "providers": {
       "google-antigravity-cli": {
         "aliases": {
-          "flash": "gemini-3.8-flash",
-          "pro": "gemini-3.1-pro",
+          "hydrogen": "gemini-4-hydrogen",
+          "neon": "gemini-4-neon",
+          "carbon": "gemini-4-carbon",
+          "flash": "gemini-4-hydrogen",
           "sonnet": "claude-sonnet-4-6",
           "opus": "claude-opus-4-6-thinking",
           "gpt": "gpt-oss-120b-medium"
@@ -83,39 +96,23 @@
       "google-antigravity-cli": {
         "baseUrl": "http://antigravity.local",
         "api": "google-generative-ai",
-        "defaultModel": "gemini-3.8-flash",
+        "defaultModel": "gemini-4-hydrogen",
         "models": [
           {
-            "id": "gemini-3.8-flash",
-            "name": "Gemini 3.8 Flash",
-            "input": ["text", "image"],
+            "id": "gemini-4-hydrogen",
+            "name": "Gemini 4 Hydrogen",
+            "input": [
+              "text",
+              "image"
+            ],
             "contextWindow": 1000000,
             "reasoning": true,
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-          },
-          {
-            "id": "claude-sonnet-4-6",
-            "name": "Claude Sonnet 4.6 (Thinking)",
-            "input": ["text", "image"],
-            "contextWindow": 200000,
-            "reasoning": true,
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-          },
-          {
-            "id": "claude-opus-4-6-thinking",
-            "name": "Claude Opus 4.6 (Thinking)",
-            "input": ["text", "image"],
-            "contextWindow": 200000,
-            "reasoning": true,
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-          },
-          {
-            "id": "gpt-oss-120b-medium",
-            "name": "GPT-OSS 120B (Medium)",
-            "input": ["text"],
-            "contextWindow": 128000,
-            "reasoning": true,
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0
+            }
           }
         ]
       }
@@ -157,14 +154,18 @@
       },
       "permissionMode": {
         "type": "string",
-        "enum": ["skip", "sandbox", "settings"],
+        "enum": [
+          "skip",
+          "sandbox",
+          "settings"
+        ],
         "default": "skip",
-        "description": "How agy may run tools. skip: --dangerously-skip-permissions (auto-approve everything, the only mode that works with no further setup). sandbox: --sandbox (terminal restrictions). settings: neither flag, deferring to permissions.allow in ~/.gemini/antigravity-cli/settings.json."
+        "description": "How agy may run tools in headless mode, where it cannot ask. skip: --dangerously-skip-permissions (auto-approve everything; the only mode that works with no further setup). sandbox: --sandbox (terminal restrictions). settings: neither flag; agy follows permissions.allow in ~/.gemini/antigravity-cli/settings.json and denies everything else."
       },
       "exposeOpenClawTools": {
         "type": "boolean",
         "default": true,
-        "description": "Publish OpenClaw's loopback MCP server into agy's HOME-level ~/.gemini/config/mcp_config.json for the duration of each run, so agy can call OpenClaw tools. Entries are namespaced under the openclaw__ prefix and removed when the run ends; your own servers are left untouched. Set false to leave agy's MCP config alone."
+        "description": "Give agy OpenClaw's tools (message, sessions, cron, …) through OpenClaw's loopback MCP server. The server and its per-run token are written to a private temporary directory that only this run loads (agy --add-dir); your own ~/.gemini/config/mcp_config.json is never modified. Set false to run agy without OpenClaw tools."
       },
       "stream": {
         "type": "boolean",
@@ -177,15 +178,20 @@
       },
       "userDataDir": {
         "type": "string",
-        "description": "Custom Antigravity data directory (default: ~/.gemini/antigravity-cli). Overridden by ANTIGRAVITY_USER_DATA_DIR."
+        "description": "Where the plugin looks for agy's conversation store (default: ~/.gemini/antigravity-cli). agy itself always uses its default location; only set this if you moved that directory. Overridden by ANTIGRAVITY_USER_DATA_DIR."
       },
       "maxResumeDbBytes": {
         "oneOf": [
-          { "type": "integer", "minimum": 0 },
-          { "type": "boolean", "const": false }
+          {
+            "type": "integer",
+            "minimum": 0
+          },
+          {
+            "type": "boolean"
+          }
         ],
-        "default": 2000000,
-        "description": "Cap on the SQLite size (bytes) of an agy conversation the plugin will --conversation-resume. Above the cap, --conversation <id> is dropped so agy starts a fresh conversation and the catch-up hook re-seeds recent turns. Set to false to disable the guard and always resume regardless of size."
+        "default": false,
+        "description": "Optional cap on the SQLite size (bytes) of an agy conversation the plugin will resume. Above it, --conversation is dropped and agy starts fresh, losing its own history of the chat. Off by default: agy 1.5 compacts its own context, and a new conversation already weighs about 0.5 MB. true uses a 2,000,000-byte cap."
       },
       "sessionCatalog": {
         "type": "object",
@@ -211,7 +217,7 @@
     },
     "maxResumeDbBytes": {
       "label": "Conversation Resume Cap",
-      "help": "Above this SQLite size, the plugin refuses to --conversation-resume and lets agy start fresh so replayed subagent history doesn't balloon the context window. Set to false to disable.",
+      "help": "Off by default. When set, conversations above this SQLite size are not resumed and agy starts fresh without its earlier history.",
       "advanced": true
     }
   }

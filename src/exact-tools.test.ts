@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { EXACT_CAP_ENV, prepareExactToolExecution, restrictExecutionArgs, scopedMcpServer, validateExactCap } from "./exact-tools.ts";
+import { EXACT_CAP_ENV, prepareExactToolExecution, redactConversationIds, restrictExecutionArgs, scopedMcpServer, validateExactCap } from "./exact-tools.ts";
 
 const captured = {
   mcpServers: {
@@ -44,6 +44,34 @@ describe("exact Antigravity tool cap", () => {
       { url: captured.mcpServers.openclaw.url, headers: { ...captured.mcpServers.openclaw.headers, Authorization: "Bearer " } },
       { url: captured.mcpServers.openclaw.url, headers: { Authorization: "Bearer ${TOKEN}", "x-openclaw-cli-capture-key": "test" } },
     ]) expect(() => scopedMcpServer({ mcpServers: { openclaw: server } }, "unique")).toThrow();
+  });
+
+  it("carries OpenClaw's system prompt into the private agent, with no persona of its own", async () => {
+    const prepared = await prepareExactToolExecution({
+      args: [],
+      env: { [EXACT_CAP_ENV]: JSON.stringify({ native: [], openClaw: [] }) },
+      systemPrompt: "You are Juno.",
+    });
+    try {
+      const root = prepared.args.at(-1)!;
+      const name = prepared.args[prepared.args.indexOf("--agent") + 1]!;
+      const raw = await fs.readFile(path.join(root, ".agents", "agents", `${name}.md`), "utf8");
+      expect(raw).toContain("# OpenClaw system instructions\nYou are Juno.");
+      expect(raw).not.toMatch(/Morrow/);
+    } finally { await prepared.cleanup(); }
+  });
+
+  it("removes conversation ids from a restricted run's stream", () => {
+    const line = JSON.stringify({
+      event: "result",
+      result: { conversation_id: "abc", status: "SUCCESS", response: "hi" },
+    });
+    expect(JSON.parse(redactConversationIds(line))).toEqual({
+      event: "result",
+      result: { status: "SUCCESS", response: "hi" },
+    });
+    expect(JSON.parse(redactConversationIds('{"event":"init","conversation_id":"abc"}'))).toEqual({ event: "init" });
+    expect(redactConversationIds("not json")).toBe("not json");
   });
 
   it("stages an empty cap without reading ambient MCP settings", async () => {

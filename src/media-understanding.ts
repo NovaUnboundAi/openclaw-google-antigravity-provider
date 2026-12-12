@@ -1,24 +1,22 @@
 // MediaUnderstandingProvider for image description via agy.
 //
-// Agy's Gemini + Claude models handle vision natively; openclaw stages
-// images for our regular CLI backend by writing them into the workspace
-// and appending the path to the prompt. Here we expose the same
-// capability as a one-shot provider so any openclaw feature that wants
-// image understanding (e.g. inline image tools in another provider's
-// turn) can delegate to agy — no need to route the whole conversation
-// through us.
+// Agy's Gemini + Claude models handle vision natively. This exposes that as a
+// one-shot provider so any OpenClaw feature that wants image understanding
+// can delegate to agy without routing a whole conversation through it.
 //
-// The invocation is deliberately lightweight: single-shot `agy --print`
-// with a fresh scratch workspace, no `--conversation`, no MCP bridge.
-// Agy sees just the image path and the description prompt, replies once,
-// exits.
+// Each call runs `agy --print` in a fresh private directory holding only the
+// image. Images are untrusted input, so the run does not auto-approve tools:
+// a session-only `--settings` rule allows reading files in that directory and
+// agy's headless mode denies everything else (shell, writes, network tools).
+// The throwaway agy conversation is deleted afterwards so it does not show up
+// in the session catalog.
 
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { MediaUnderstandingProviderPlugin } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveAntigravityDataDir } from "./backend.js";
+import { GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID, modelRequiresEffortFlag } from "./backend.js";
 
 // The Request/Result types aren't re-exported from the SDK barrel we
 // depend on, so mirror the fields we actually read. Keep in sync with
@@ -31,6 +29,7 @@ type ImageDescriptionRequest = {
   prompt?: string;
   maxTokens?: number;
   timeoutMs: number;
+  signal?: AbortSignal;
   profile?: string;
   preferredProfile?: string;
   authStore?: unknown;
@@ -47,9 +46,11 @@ type ImagesDescriptionResult = { text: string; model?: string };
 
 export const ANTIGRAVITY_MEDIA_UNDERSTANDING_ID = "google-antigravity-cli";
 
-const DEFAULT_VISION_MODEL = "gemini-3.8-flash";
+const DEFAULT_VISION_MODEL = GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID;
 const DEFAULT_PROMPT =
   "Describe the attached image in detail. Cover subject, composition, notable objects, any visible text, and inferred context. Reply in plain prose.";
+// Output beyond this is dropped; a description is never this long.
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 function safeFileName(name: string): string {
   return name.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 128) || "image.bin";
@@ -70,65 +71,122 @@ function extForMime(mime?: string, fallback?: string): string {
   }
 }
 
-async function runAgy(options: {
+export type RunAgyOptions = {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly timeoutMs: number;
-}): Promise<string> {
-  const { command, args, cwd, env, timeoutMs } = options;
+  readonly signal?: AbortSignal;
+};
+
+function collectBounded(stream: NodeJS.ReadableStream | null, chunks: Buffer[]): void {
+  let size = 0;
+  stream?.on("data", (d: Buffer) => {
+    if (size >= MAX_OUTPUT_BYTES) return;
+    const room = MAX_OUTPUT_BYTES - size;
+    const piece = d.length > room ? d.subarray(0, room) : d;
+    chunks.push(piece);
+    size += piece.length;
+  });
+}
+
+async function runAgy(options: RunAgyOptions): Promise<string> {
+  const { command, args, cwd, env, timeoutMs, signal } = options;
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   return await new Promise<string>((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
-    child.stdout.on("data", (d: Buffer) => chunks.push(d));
-    child.stderr.on("data", (d: Buffer) => errChunks.push(d));
-    const timer = setTimeout(() => {
+    collectBounded(child.stdout, chunks);
+    collectBounded(child.stderr, errChunks);
+    const stop = () => {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 2000).unref();
-    }, timeoutMs);
+    };
+    const timer = setTimeout(stop, timeoutMs);
     timer.unref();
-    child.on("error", (err) => {
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      stop();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const done = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    child.on("error", (err) => {
+      done();
       reject(err);
     });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
+    child.on("close", (code, sig) => {
+      done();
+      if (aborted) return reject(new DOMException("Aborted", "AbortError"));
       const stdout = Buffer.concat(chunks).toString("utf8");
       if (code === 0) return resolve(stdout);
       const stderr = Buffer.concat(errChunks).toString("utf8").trim();
-      const reason = signal ? `killed by ${signal}` : `exited ${code}`;
+      const reason = sig ? `killed by ${sig}` : `exited ${code}`;
       reject(new Error(`agy image-description ${reason}: ${stderr || "(no stderr)"}`));
     });
   });
 }
 
-// Extract user-facing prose from agy's `stream-json` output or fall back
-// to raw stdout if agy was run in text mode.
-function extractProse(stdout: string): string {
-  const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const collected: string[] = [];
-  for (const line of lines) {
-    if (line.startsWith("{") && line.endsWith("}")) {
-      try {
-        const evt = JSON.parse(line) as { type?: string; text?: string; delta?: string; content?: string };
-        const piece = evt.text ?? evt.delta ?? evt.content;
-        if (typeof piece === "string" && piece.trim()) {
-          collected.push(piece);
-        }
-        continue;
-      } catch {
-        // fall through — probably plain text on that line
+// Pulls the reply and conversation id out of agy's stream-json output. Falls
+// back to the raw text when the output is not stream-json (older CLIs).
+function parseStreamJson(stdout: string): { text: string; conversationId?: string; error?: string } {
+  let text = "";
+  let deltas = "";
+  let conversationId: string | undefined;
+  let error: string | undefined;
+  let sawJson = false;
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line.startsWith("{")) continue;
+    let record: any;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    sawJson = true;
+    if (typeof record?.conversation_id === "string") conversationId ??= record.conversation_id;
+    const step = record?.step_update;
+    if (step?.step_type === "agent_response" && typeof step.text_delta === "string") {
+      deltas += step.text_delta;
+    }
+    const result = record?.result;
+    if (record?.event === "result" && result) {
+      if (typeof result.conversation_id === "string") conversationId = result.conversation_id;
+      if (typeof result.response === "string") text = result.response;
+      if (result.status === "ERROR" || result.status === "FAILED") {
+        error = String(result.error ?? result.message ?? "agy reported an error");
       }
     }
-    collected.push(line);
   }
-  return collected.join("\n").trim();
+  if (!sawJson) return { text: stdout.trim() };
+  return { text: (text || deltas).trim(), ...(conversationId ? { conversationId } : {}), ...(error ? { error } : {}) };
+}
+
+// Kept for tests and older callers: prose from text or stream-json output.
+function extractProse(stdout: string): string {
+  return parseStreamJson(stdout).text;
+}
+
+async function deleteConversation(
+  execute: typeof runAgy,
+  command: string,
+  env: NodeJS.ProcessEnv,
+  id: string,
+): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return;
+  await execute({
+    command,
+    args: ["conversations", "clean", "--yes", id],
+    cwd: os.tmpdir(),
+    env,
+    timeoutMs: 30_000,
+  }).catch(() => undefined);
 }
 
 export function buildAntigravityMediaUnderstandingProvider(options: {
@@ -143,43 +201,44 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
   const describeImage = async (
     req: ImageDescriptionRequest,
   ): Promise<ImageDescriptionResult> => {
-    const workspace = await fs.mkdtemp(
-      path.join(os.tmpdir(), "agy-vision-"),
-    );
+    const created = await fs.mkdtemp(path.join(os.tmpdir(), "agy-vision-"));
+    // Permission rules match resolved paths (macOS puts tmp behind /private).
+    const workspace = await fs.realpath(created).catch(() => created);
+    let conversationId: string | undefined;
     try {
       const fileName = safeFileName(req.fileName || `image${extForMime(req.mime)}`);
       const imagePath = path.join(workspace, fileName);
-      await fs.writeFile(imagePath, req.buffer);
+      await fs.writeFile(imagePath, req.buffer, { mode: 0o600 });
 
       const userPrompt = req.prompt?.trim() || DEFAULT_PROMPT;
       const composed = `${userPrompt}\n\nImage file: ${imagePath}`;
       const model = req.model?.trim() || DEFAULT_VISION_MODEL;
       const timeoutMs = Math.max(req.timeoutMs, 5000);
-      const timeoutSeconds = Math.ceil(timeoutMs / 1000);
-      const timeoutFlag = `${timeoutSeconds}s`;
+      const timeoutFlag = `${Math.ceil(timeoutMs / 1000)}s`;
 
       const childEnv: NodeJS.ProcessEnv = { ...env };
       // Isolate from any ambient google auth env that might redirect agy.
       delete childEnv.GEMINI_API_KEY;
       delete childEnv.GOOGLE_API_KEY;
       delete childEnv.GOOGLE_APPLICATION_CREDENTIALS;
-      // Keep agy off the shared user data dir so a concurrent conversation
-      // isn't polluted — use a per-invocation scratch.
-      childEnv.ANTIGRAVITY_USER_DATA_DIR = path.join(workspace, ".agy");
-      resolveAntigravityDataDir(childEnv); // touch to keep the import in use
 
+      const settings = JSON.stringify({
+        permissions: { allow: [`read_file(${workspace}/*)`] },
+      });
       const args = [
         "--print",
         composed,
         "--print-timeout",
         timeoutFlag,
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--settings",
+        settings,
         "--model",
         model,
       ];
-      if (model.startsWith("gemini-") && !/-(?:low|medium|high)$/.test(model)) {
-        args.push("--effort", "low");
-      }
-      args.push("--dangerously-skip-permissions");
+      if (modelRequiresEffortFlag(model)) args.push("--effort", "low");
 
       const stdout = await execute({
         command,
@@ -187,18 +246,20 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
         cwd: workspace,
         env: childEnv,
         timeoutMs,
+        ...(req.signal ? { signal: req.signal } : {}),
       });
-      const text = extractProse(stdout) || "(agy returned no describable text)";
-      return { text, model };
+      const parsed = parseStreamJson(stdout);
+      conversationId = parsed.conversationId;
+      if (parsed.error && !parsed.text) throw new Error(`agy image-description failed: ${parsed.error}`);
+      return { text: parsed.text || "(agy returned no describable text)", model };
     } finally {
+      if (conversationId) await deleteConversation(execute, command, env, conversationId);
       // Log cleanup failures so orphan temp workspaces don't accumulate
-      // silently. `rm` on a fresh mkdtemp should always succeed; a
-      // failure here means something external (antivirus, still-open
-      // file handle) held the dir.
-      await fs.rm(workspace, { recursive: true, force: true }).catch((error) => {
+      // silently.
+      await fs.rm(created, { recursive: true, force: true }).catch((error) => {
         // eslint-disable-next-line no-console
         console.warn(
-          `[google-antigravity-cli] failed to clean vision workspace ${workspace}: ${
+          `[google-antigravity-cli] failed to clean vision workspace ${created}: ${
             (error as Error).message
           }`,
         );
@@ -222,6 +283,7 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
         prompt: req.prompt,
         maxTokens: req.maxTokens,
         timeoutMs: req.timeoutMs,
+        ...(req.signal ? { signal: req.signal } : {}),
         profile: req.profile,
         preferredProfile: req.preferredProfile,
         authStore: req.authStore,
@@ -247,4 +309,4 @@ export function buildAntigravityMediaUnderstandingProvider(options: {
 
 // Exported for tests that want to inspect the prose extractor without
 // touching agy.
-export const _test = { extractProse, safeFileName, extForMime };
+export const _test = { extractProse, parseStreamJson, safeFileName, extForMime };

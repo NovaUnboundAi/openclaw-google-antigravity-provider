@@ -8,13 +8,11 @@ import {
   type ProviderPlugin,
   type UnifiedModelCatalogProviderContext,
 } from "openclaw/plugin-sdk/plugin-entry";
-import path from "node:path";
 import {
   buildGoogleAntigravityCliBackend,
   GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF,
   GOOGLE_ANTIGRAVITY_PROVIDER_ID,
   resolveAntigravityDataDir,
-  resolveCachedConversationId,
 } from "./backend.js";
 import {
   clearAntigravityModelsCache,
@@ -29,13 +27,6 @@ import {
   buildCrossProviderCatchUp,
   defaultCatchUpMaxChars,
 } from "./session-continuity.js";
-import {
-  buildWorkspaceContextBlock,
-  defaultWorkspaceContextMaxChars,
-  readWorkspaceBootstrapFiles,
-  workspaceBootstrapFingerprint,
-  WorkspaceContextDeliveryTracker,
-} from "./workspace-bootstrap.js";
 import { registerAntigravitySessionCatalog } from "./session-catalog.js";
 import { antigravityToolsFactory } from "./tools.js";
 import { buildAntigravityCommand } from "./commands.js";
@@ -339,22 +330,18 @@ export async function listGoogleAntigravityCatalog(
 // `before_prompt_build` runs on the CLI path with the session transcript, and
 // its `prependContext` is folded into the outgoing prompt, which makes it the
 // place to hand agy the turns it missed.
-// The agy conversation currently bound to this workspace, read from agy's own
-// cwd -> conversation cache. undefined means the next turn starts a fresh one.
-async function currentConversationId(cwd: string): Promise<string | undefined> {
-  const dataDir = resolveAntigravityDataDir(process.env);
-  return resolveCachedConversationId({
-    cachePath: path.join(dataDir, "cache", "last_conversations.json"),
-    cwd,
-  });
-}
-
+//
+// Workspace instructions (AGENTS.md, SOUL.md, …) no longer go through here:
+// the backend now declares a system-prompt transport, so OpenClaw includes
+// them in the system prompt it hands the wrapper on every turn.
+//
+// The hook reads the conversation, so a plugin loaded from a local path needs
+// `plugins.entries.google-antigravity-cli.hooks.allowConversationAccess: true`
+// (or an approved install with `contracts.conversationAccess`).
 export function registerAntigravityCatchUpHook(
   api: OpenClawPluginApi,
   providerId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
 ): void {
-  const tracker = new WorkspaceContextDeliveryTracker();
-
   // `before_prompt_build` is a typed plugin hook. The internal
   // `registerHook()` API accepts the name but does not dispatch underscore
   // hooks through the typed runner, so using it silently disables this hook.
@@ -364,51 +351,15 @@ export function registerAntigravityCatchUpHook(
       // Only our own turns: another provider's turn needs no agy catch-up.
       const eventProvider = ctx.modelProviderId?.trim().toLowerCase();
       if (eventProvider !== providerId) return;
-
-      const blocks: string[] = [];
-
-      // Workspace instructions first: they frame everything that follows.
-      // `ctx.workspaceDir` is resolved per run, so a multi-agent gateway gets
-      // each agent's own workspace rather than a shared one.
-      const workspaceDir = ctx.workspaceDir?.trim() ?? "";
-      const agentId = ctx.agentId;
-      if (workspaceDir) {
-        try {
-          const conversationId = await currentConversationId(workspaceDir);
-          // Read first so an edit to the instructions re-delivers into a
-          // conversation that is otherwise still healthy.
-          const files = await readWorkspaceBootstrapFiles(workspaceDir);
-          const fingerprint = workspaceBootstrapFingerprint(files);
-          if (
-            files.length > 0 &&
-            tracker.shouldSend(agentId, workspaceDir, conversationId, fingerprint)
-          ) {
-            const block = buildWorkspaceContextBlock({
-              workspaceDir,
-              agentId,
-              files,
-              maxChars: defaultWorkspaceContextMaxChars(),
-            });
-            if (block) blocks.push(block);
-          }
-        } catch {
-          // Workspace context is an enhancement; a turn is still valid without
-          // it, so a read failure must not take the turn down.
-        }
-      }
-
-      const messages = event.messages;
       const catchUp = buildCrossProviderCatchUp({
-        messages,
+        messages: event.messages,
         providerId,
         currentPrompt: event.prompt,
         maxChars: defaultCatchUpMaxChars(),
       });
-      if (catchUp) blocks.push(catchUp);
-
-      return blocks.length > 0 ? { prependContext: blocks.join("\n\n") } : undefined;
+      return catchUp ? { prependContext: catchUp } : undefined;
     },
-    { registrationId: `${providerId}:catch-up-and-workspace-context` },
+    { registrationId: `${providerId}:catch-up` },
   );
 }
 

@@ -26,10 +26,7 @@ describe("self-contained package entries", () => {
     );
     const manifestProvider = manifest.modelCatalog.providers[GOOGLE_ANTIGRAVITY_PROVIDER_ID];
     expect(manifestProvider.models.map((model: { id: string }) => model.id)).toEqual([
-      "gemini-3.8-flash",
-      "claude-sonnet-4-6",
-      "claude-opus-4-6-thinking",
-      "gpt-oss-120b-medium",
+      "gemini-4-hydrogen",
     ]);
     expect(`${GOOGLE_ANTIGRAVITY_PROVIDER_ID}/${manifestProvider.defaultModel}`).toBe(
       GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF,

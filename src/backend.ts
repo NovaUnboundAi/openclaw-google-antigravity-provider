@@ -1,12 +1,17 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import os from "node:os";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { DEFAULT_PRINT_TIMEOUT, formatGoDuration } from "./config.js";
-import { applyOpenClawMcpBridge, resolveAgyMcpConfigPath } from "./mcp-bridge.js";
-import { EXACT_CAP_ENV, restrictExecutionArgs, validateExactCap } from "./exact-tools.ts";
+import { EXACT_CAP_ARG, EXACT_CAP_ENV, restrictExecutionArgs, validateExactCap } from "./exact-tools.ts";
+import {
+  AGY_EFFORT_LEVELS,
+  GEMINI_EFFORT_SUFFIX,
+  knownEffortsForModel,
+  type AgyEffort,
+} from "./models.js";
+import { SYSTEM_PROMPT_FILE_ARG } from "./run-config.ts";
 
 type CliBackendPlugin = Parameters<OpenClawPluginApi["registerCliBackend"]>[0];
 type CliBackendConfig = CliBackendPlugin["config"];
@@ -59,72 +64,41 @@ export function applyPermissionMode(
   else if (mode === "sandbox") stripped.push(SANDBOX_FLAG);
   return stripped;
 }
+export const GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID = "gemini-4-hydrogen";
 export const GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_REF =
-  "google-antigravity-cli/gemini-3.8-flash";
+  `google-antigravity-cli/${GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID}`;
 
+// Short names for `--model`. Which models exist depends on the account's plan
+// and changes over time, so these are conveniences only: any id `agy models`
+// prints works directly, and effort-baked ids (`gemini-4-hydrogen-high`) pin
+// their level instead of following the thinking slider.
 export const GOOGLE_ANTIGRAVITY_MODEL_ALIASES: Record<string, string> = {
-  // Bare shortcuts map to the base family, where the thinking-level slider
-  // supplies the effort at execution time. Shortcuts that *name* an effort
-  // resolve to the matching effort-baked id instead — collapsing them to the
-  // base family would drop the level the user explicitly asked for and let
-  // the slider silently override it.
-  flash: "gemini-3.8-flash",
-  "flash-high": "gemini-3.8-flash-high",
-  "flash-medium": "gemini-3.8-flash-medium",
-  "flash-low": "gemini-3.8-flash-low",
-  // Preserve explicit legacy selections without advertising them as current
-  // catalog rows or silently redirecting a Pro request to a Flash model.
-  pro: "gemini-3.1-pro",
-  // agy publishes Pro as high/low only — there is no `gemini-3.1-pro-medium`.
-  "pro-low": "gemini-3.1-pro-low",
-  "pro-high": "gemini-3.1-pro-high",
+  hydrogen: "gemini-4-hydrogen",
+  neon: "gemini-4-neon",
+  carbon: "gemini-4-carbon",
+  flash: "gemini-4-hydrogen",
   sonnet: "claude-sonnet-4-6",
   opus: "claude-opus-4-6-thinking",
   gpt: "gpt-oss-120b-medium",
-  // Base identity aliases (canonical).
-  "gemini-3.8-flash": "gemini-3.8-flash",
-  "gemini-3.7-flash": "gemini-3.7-flash",
-  "gemini-3.6-flash": "gemini-3.6-flash",
-  "gemini-3.1-pro": "gemini-3.1-pro",
-  "claude-sonnet-4-6": "claude-sonnet-4-6",
-  "claude-opus-4-6-thinking": "claude-opus-4-6-thinking",
-  "gpt-oss-120b-medium": "gpt-oss-120b-medium",
-  // Effort-baked identity aliases kept for existing configs. Availability is
-  // decided by agy; the ID already carries the effort so none is injected.
-  "gemini-3.8-flash-high": "gemini-3.8-flash-high",
-  "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
-  "gemini-3.8-flash-low": "gemini-3.8-flash-low",
-  "gemini-3.7-flash-high": "gemini-3.7-flash-high",
-  "gemini-3.7-flash-medium": "gemini-3.7-flash-medium",
-  "gemini-3.7-flash-low": "gemini-3.7-flash-low",
-  "gemini-3.6-flash-high": "gemini-3.6-flash-high",
-  "gemini-3.6-flash-medium": "gemini-3.6-flash-medium",
-  "gemini-3.6-flash-low": "gemini-3.6-flash-low",
-  "gemini-3.1-pro-low": "gemini-3.1-pro-low",
-  "gemini-3.1-pro-high": "gemini-3.1-pro-high",
-  // Legacy dotted aliases from earlier README examples.
+  // Legacy dotted spellings from earlier README examples.
   "claude-sonnet-4.6": "claude-sonnet-4-6",
   "claude-opus-4.6": "claude-opus-4-6-thinking",
   "gpt-oss-120b": "gpt-oss-120b-medium",
 };
 
-export type AgyEffort = "low" | "medium" | "high";
+export type { AgyEffort } from "./models.js";
 
 // Effort used when a model needs `--effort` but openclaw gave us no usable
-// thinking level. agy has no "off", so the slider being off or unset lands on
-// its cheapest setting rather than silently upgrading the request.
+// thinking level: the cheapest level the family offers.
 export const DEFAULT_AGY_EFFORT: AgyEffort = "low";
 
-// Openclaw exposes eight canonical thinking levels; agy accepts three.
-// `off`/`minimal`/`low` → `low`, `medium`/`adaptive` → `medium`,
-// `high`/`xhigh`/`max` → `high`. An unrecognized or missing level returns
-// `undefined`; callers that must supply an effort fall back to
-// DEFAULT_AGY_EFFORT.
-export function mapThinkingLevelToAgyEffort(
-  level?: string,
-): AgyEffort | undefined {
+// OpenClaw's thinking levels map one-to-one onto agy 1.5's effort scale,
+// except `minimal` and `adaptive`, which agy has no equivalent for. The
+// result is then clamped onto what the selected family actually offers.
+export function mapThinkingLevelToAgyEffort(level?: string): AgyEffort | undefined {
   switch (level) {
     case "off":
+      return "none";
     case "minimal":
     case "low":
       return "low";
@@ -132,67 +106,61 @@ export function mapThinkingLevelToAgyEffort(
     case "adaptive":
       return "medium";
     case "high":
-    case "xhigh":
-    case "max":
       return "high";
+    case "xhigh":
+      return "xhigh";
+    case "max":
+      return "max";
     default:
       return undefined;
   }
 }
 
-// Effort-baked model IDs (e.g. `gemini-3.7-flash-high`) already carry the
-// level via the ID itself; injecting `--effort` on top is redundant. Keep
-// the injection behavior strictly opt-in per model.
+// Effort-baked model IDs (e.g. `gemini-4-hydrogen-high`) already carry the
+// level via the ID itself; injecting `--effort` on top is redundant.
 export function modelIdHasBakedEffort(modelId: string): boolean {
-  if (!modelId.startsWith("gemini-")) return false;
-  return /-(?:high|medium|low)$/.test(modelId);
+  return modelId.startsWith("gemini-") && GEMINI_EFFORT_SUFFIX.test(modelId);
 }
 
 // Only the Gemini families take `--effort`. agy rejects the flag outright for
 // the others:
-//   invalid model selection (--model "claude-sonnet-4-6" --effort "high"):
 //   --effort is not supported for model "claude-sonnet-4-6"
-// GPT-OSS is published as `gpt-oss-120b-medium`, i.e. its level is part of the
-// id, so it needs nothing injected either.
 export function modelSupportsEffortFlag(modelId: string): boolean {
   return modelId.startsWith("gemini-");
 }
 
 // Collapsed Gemini base ids do not exist in agy's own catalog — `agy models`
-// only lists the effort-baked rows — so agy refuses to run them bare:
-//   --model gemini-3.7-flash requires --effort (available: low, medium, high)
-// Any Gemini id without a baked suffix therefore *must* carry `--effort`.
+// only lists the effort-baked rows — so agy refuses to run them bare. Any
+// Gemini id without a baked suffix therefore *must* carry `--effort`.
 export function modelRequiresEffortFlag(modelId: string): boolean {
   return modelSupportsEffortFlag(modelId) && !modelIdHasBakedEffort(modelId);
 }
 
-const EFFORT_ORDER: readonly AgyEffort[] = ["low", "medium", "high"];
-
-// Not every family offers all three levels. `agy models` lists Pro as only
-// `gemini-3.1-pro-high` and `gemini-3.1-pro-low`, and agy rejects the middle:
-//   invalid model selection (--model "gemini-3.1-pro" --effort "medium"):
-//   gemini-3.1-pro has no "medium" effort (available: low, high)
-// Families absent from this map are assumed to offer all three, which matches
-// every Flash row agy currently publishes.
-const MODEL_AVAILABLE_EFFORTS: Record<string, readonly AgyEffort[]> = {
+// Families agy is known to publish with a reduced set, for when no live
+// catalog has been fetched yet. The live `agy models` list always wins.
+const FALLBACK_AVAILABLE_EFFORTS: Record<string, readonly AgyEffort[]> = {
   "gemini-3.1-pro": ["low", "high"],
 };
+const DEFAULT_AVAILABLE_EFFORTS: readonly AgyEffort[] = ["low", "medium", "high"];
 
 export function availableEffortsForModel(modelId: string): readonly AgyEffort[] {
-  return MODEL_AVAILABLE_EFFORTS[modelId] ?? EFFORT_ORDER;
+  return (
+    knownEffortsForModel(modelId) ??
+    FALLBACK_AVAILABLE_EFFORTS[modelId] ??
+    DEFAULT_AVAILABLE_EFFORTS
+  );
 }
 
 // Snap a requested effort onto what the family actually supports. Ties break
-// downward, so a `medium` slider on Pro resolves to `low` rather than silently
-// upgrading the request to `high`.
+// downward, so a request between two offered levels never silently costs more.
 export function clampEffortForModel(modelId: string, effort: AgyEffort): AgyEffort {
   const available = availableEffortsForModel(modelId);
-  if (available.includes(effort)) return effort;
-  const target = EFFORT_ORDER.indexOf(effort);
+  if (available.length === 0 || available.includes(effort)) return effort;
+  const target = AGY_EFFORT_LEVELS.indexOf(effort);
   let best = available[0]!;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const candidate of available) {
-    const distance = Math.abs(EFFORT_ORDER.indexOf(candidate) - target);
+    const distance = Math.abs(AGY_EFFORT_LEVELS.indexOf(candidate) - target);
     if (distance < bestDistance) {
       best = candidate;
       bestDistance = distance;
@@ -201,16 +169,9 @@ export function clampEffortForModel(modelId: string, effort: AgyEffort): AgyEffo
   return best;
 }
 
-const CONVERSATION_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function normalizeOptionalString(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
-}
-
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
-  return error instanceof Error && "code" in error;
 }
 
 export function resolveHomeDir(env: NodeJS.ProcessEnv): string {
@@ -224,87 +185,6 @@ export function resolveAntigravityDataDir(env: NodeJS.ProcessEnv): string {
   if (configured === "~") return homeDir;
   if (configured.startsWith("~/")) return path.join(homeDir, configured.slice(2));
   return path.resolve(configured);
-}
-
-export async function readConversationCache(
-  cachePath: string,
-): Promise<Record<string, string> | undefined> {
-  let raw: string;
-  try {
-    raw = await fs.readFile(cachePath, "utf8");
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") return undefined;
-    throw error;
-  }
-  // agy writes this file synchronously at turn end but a killed / crashed
-  // process can leave it truncated. Treat malformed JSON the same as
-  // "cache missing" — the caller falls back to launching a fresh
-  // conversation instead of crashing the turn.
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (error) {
-    // eslint-disable-next-line no-console
-    console.warn(
-      `[google-antigravity-cli] ignoring malformed conversation cache at ${cachePath}: ${
-        (error as Error).message
-      }`,
-    );
-    return undefined;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  return parsed as Record<string, string>;
-}
-
-// Windows and macOS both default to case-insensitive filesystems, so agy and
-// openclaw can name the same directory differently (`C:\\Users\\Chris` vs
-// `c:\\users\\chris`). Windows additionally accepts either separator. An exact
-// string miss here is not cosmetic: it makes captureSessionId throw, which
-// drops the session binding, restarts the agy conversation every turn, and
-// with it the accumulated prompt cache.
-const CASE_INSENSITIVE_FS =
-  process.platform === "win32" || process.platform === "darwin";
-
-function normalizeCwdKey(value: string): string {
-  // path.normalize is platform-native, so it unifies separators on Windows
-  // and leaves POSIX paths alone. Trailing separators are dropped so
-  // `/work` and `/work/` compare equal.
-  const normalized = path.normalize(value).replace(/[\\/]+$/, "");
-  return CASE_INSENSITIVE_FS ? normalized.toLowerCase() : normalized;
-}
-
-function validConversationId(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return CONVERSATION_ID_PATTERN.test(trimmed) ? trimmed : undefined;
-}
-
-export async function resolveCachedConversationId(params: {
-  cachePath: string;
-  cwd: string;
-}): Promise<string | undefined> {
-  const cache = await readConversationCache(params.cachePath);
-  if (!cache) return undefined;
-  const cwdCandidates = new Set<string>([params.cwd, path.resolve(params.cwd)]);
-  try {
-    cwdCandidates.add(await fs.realpath(params.cwd));
-  } catch {}
-
-  // Exact match first: cheapest, and authoritative when agy wrote the key
-  // exactly as openclaw spells it.
-  for (const cwd of cwdCandidates) {
-    const exact = validConversationId(cache[cwd]);
-    if (exact) return exact;
-  }
-
-  // Then a normalized sweep for separator, trailing-slash, and case drift.
-  const wanted = new Set([...cwdCandidates].map(normalizeCwdKey));
-  for (const [key, value] of Object.entries(cache)) {
-    if (!wanted.has(normalizeCwdKey(key))) continue;
-    const match = validConversationId(value);
-    if (match) return match;
-  }
-  return undefined;
 }
 
 function resolvePluginConfig(
@@ -346,6 +226,22 @@ export type ParsedCliBackendEvent =
       errorText?: string;
     }
   | { kind: "sessionId"; sessionId: string };
+
+// `denied_actions: [{ action: "command", display_name: "Bash" }]` → "Bash (command)".
+function describeDeniedActions(value: unknown): string | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const names = value
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return undefined;
+      const { action, display_name: display } = entry as { action?: unknown; display_name?: unknown };
+      const label = typeof display === "string" && display.trim() ? display.trim() : undefined;
+      const kind = typeof action === "string" && action.trim() ? action.trim() : undefined;
+      if (label && kind) return `${label} (${kind})`;
+      return label ?? kind;
+    })
+    .filter((name): name is string => Boolean(name));
+  return names.length > 0 ? [...new Set(names)].join(", ") : undefined;
+}
 
 export function parseGoogleAntigravityJsonlEvent(
   line: string,
@@ -450,13 +346,27 @@ export function parseGoogleAntigravityJsonlEvent(
         });
       }
     } else {
-      events.push({
-        kind: "result",
-        text:
-          typeof res.response === "string" ? res.response : "",
-        sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
-        usage,
-      });
+      const response = typeof res.response === "string" ? res.response : "";
+      const denied = describeDeniedActions(res.denied_actions);
+      if (!response.trim() && denied) {
+        // Headless agy cannot ask for a permission; it denies the tool and
+        // ends the turn "successfully" with no reply. Surface why.
+        events.push({
+          kind: "result",
+          errorText:
+            `Antigravity needed permission for ${denied}, which headless mode cannot ask for, so the turn ended without a reply. ` +
+            `Allow it under permissions.allow in ~/.gemini/antigravity-cli/settings.json, or set the plugin's permissionMode to "skip".`,
+          sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
+          usage,
+        });
+      } else {
+        events.push({
+          kind: "result",
+          text: response,
+          sessionId: typeof res.conversation_id === "string" ? res.conversation_id : undefined,
+          usage,
+        });
+      }
     }
   }
 
@@ -513,15 +423,13 @@ export function normalizeGoogleAntigravityBackendConfig(
   return config;
 }
 
-// agy stores every subagent invocation, every task-status update and every
-// `manage_task` result forever in the conversation's SQLite (see the
-// step_type histogram in docs/AGY_STEP_SCHEMA.md — a chat with a lot of
-// background work can hit millions of tokens of replay just from that).
-// When we `--conversation <id>` into such a DB agy replays *everything*
-// on the next turn, blowing the model's context window. Above this
-// byte threshold we drop `--conversation` so agy starts a fresh
-// conversation; the openclaw catch-up hook then re-seeds the recent
-// turns it needs to keep going.
+// Optional size cap on resumed conversations. agy 1.0.x replayed a
+// conversation's whole history on resume, so a chat with heavy background work
+// could overflow the context window; this cap was the workaround. agy 1.5
+// compacts its own context, and a brand-new conversation already weighs about
+// 0.5 MB on disk, so the cap is now off unless configured. When it fires the
+// agy-side history is lost: only turns that ran on *other* providers are
+// re-sent by the catch-up hook.
 export const DEFAULT_MAX_RESUME_DB_BYTES = 2_000_000;
 
 export function resumeGuardEnabled(
@@ -531,9 +439,11 @@ export function resumeGuardEnabled(
   const raw =
     backendConfig?.maxResumeDbBytes ??
     pluginConfig?.maxResumeDbBytes;
-  if (raw === false) return { enabled: false, limitBytes: 0 };
-  const n = typeof raw === "number" && raw > 0 ? raw : DEFAULT_MAX_RESUME_DB_BYTES;
-  return { enabled: true, limitBytes: n };
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return { enabled: true, limitBytes: raw };
+  }
+  if (raw === true) return { enabled: true, limitBytes: DEFAULT_MAX_RESUME_DB_BYTES };
+  return { enabled: false, limitBytes: 0 };
 }
 
 // If `--conversation <id>` is in `args` and its SQLite on disk is over
@@ -602,7 +512,7 @@ export function resolveGoogleAntigravityExecutionArgs(
       console.warn(
         `[google-antigravity-cli] dropping --conversation ${guarded.dropped.conversationId} ` +
           `(${(guarded.dropped.bytes / 1_000_000).toFixed(1)}MB > ${(guard.limitBytes / 1_000_000).toFixed(1)}MB cap); ` +
-          `agy will start a fresh conversation and openclaw's catch-up hook will re-seed recent turns.`,
+          `agy starts a fresh conversation; its earlier history is not carried over.`,
       );
     }
   }
@@ -652,6 +562,10 @@ export function resolveGoogleAntigravityExecutionArgs(
     args.push("--effort", clampEffortForModel(modelIdWithoutProvider, requested));
   }
 
+  // agy expands a leading `/word` in print mode as one of its own slash
+  // commands or skills. OpenClaw prompts are chat text, never agy commands.
+  if (!args.includes("--disable-slash-commands")) args.push("--disable-slash-commands");
+
   if (context.toolAvailability !== undefined) {
     // Exact-cap argv rewriting is only safe when the wrapper that materializes
     // the per-run agent and PreToolUse guard is the configured entrypoint. The
@@ -663,7 +577,10 @@ export function resolveGoogleAntigravityExecutionArgs(
         "Antigravity exact tool caps require the scoped CLI wrapper",
       );
     }
-    return restrictExecutionArgs(args, wrapper.wrapperPath);
+    // The marker tells the wrapper a cap was requested, so a cap that does not
+    // arrive through the environment fails the run instead of running it
+    // unrestricted.
+    return [...restrictExecutionArgs(args, wrapper.wrapperPath), EXACT_CAP_ARG];
   }
   return args;
 }
@@ -800,16 +717,14 @@ function assertExactCapBackendConfig(params: {
 
 export function buildGoogleAntigravityCliBackend(
   backendId = GOOGLE_ANTIGRAVITY_PROVIDER_ID,
-  env: NodeJS.ProcessEnv = process.env,
+  _env: NodeJS.ProcessEnv = process.env,
 ): CliBackendPlugin {
-  const userDataDir = resolveAntigravityDataDir(env);
-  const conversationCachePath = path.join(userDataDir, "cache", "last_conversations.json");
   let exactCapWrapperConfigSnapshot: ExactCapWrapperConfigSnapshot | undefined;
 
   const backend: CliBackendPlugin = {
     id: backendId,
     modelProvider: backendId,
-    liveTest: { defaultModelRef: `${backendId}/gemini-3.8-flash` },
+    liveTest: { defaultModelRef: `${backendId}/${GOOGLE_ANTIGRAVITY_DEFAULT_MODEL_ID}` },
     nativeToolMode: "selectable",
     toolAvailabilityEnforcement: "prepare-execution",
     ownsNativeCompaction: true,
@@ -826,9 +741,6 @@ export function buildGoogleAntigravityCliBackend(
     resolveExecutionArgs: resolveGoogleAntigravityExecutionArgs,
     prepareExecution: async (ctx) => {
       const cap = ctx.toolAvailability === undefined ? undefined : validateExactCap(ctx.toolAvailability);
-      const cwd = (ctx as { cwd?: string; workspaceDir: string }).cwd ?? ctx.workspaceDir;
-      let priorConversationId: string | undefined;
-      let stagedAtMs = 0;
 
       if (cap) {
         // The exact-cap acknowledgement is meaningful only when the command
@@ -844,13 +756,10 @@ export function buildGoogleAntigravityCliBackend(
         });
       }
 
-      // MCP bridge moved to src/agy-strip-wrapper.ts so it can read the
-      // POST-capture-attempt `GEMINI_CLI_SYSTEM_SETTINGS_PATH`. openclaw's
-      // `prepareCliBundleMcpCaptureAttempt` runs after our `prepareExecution`
-      // returns and updates the env var to point at a fresh settings file
-      // carrying the resolved `x-openclaw-cli-capture-key`; writing the
-      // bridge from here reads the pre-capture file (empty key → agy gets a
-      // 401 when it calls the loopback server).
+      // The wrapper (src/agy-strip-wrapper.ts) builds the per-run MCP config,
+      // because openclaw's MCP capture attempt runs after this hook returns
+      // and rewrites GEMINI_CLI_SYSTEM_SETTINGS_PATH with the bound capture
+      // key. This hook only tells it whether to.
       const exposeTools = exposeOpenClawTools(
         ctx.config as Record<string, any> | undefined,
         backendId,
@@ -858,20 +767,10 @@ export function buildGoogleAntigravityCliBackend(
 
       return {
         ...(cap ? { toolAvailabilityEnforced: true } : {}),
-        ...(normalizeOptionalString(env.ANTIGRAVITY_USER_DATA_DIR)
-          ? {
-              env: {
-                ANTIGRAVITY_USER_DATA_DIR: userDataDir,
-                OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: String(exposeTools),
-                ...(cap ? { [EXACT_CAP_ENV]: JSON.stringify(cap) } : {}),
-              },
-            }
-          : {
-              env: {
-                OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: String(exposeTools),
-                ...(cap ? { [EXACT_CAP_ENV]: JSON.stringify(cap) } : {}),
-              },
-            }),
+        env: {
+          OPENCLAW_ANTIGRAVITY_EXPOSE_TOOLS: String(exposeTools),
+          ...(cap ? { [EXACT_CAP_ENV]: JSON.stringify(cap) } : {}),
+        },
         clearEnv: [
           ...(cap ? [] : [EXACT_CAP_ENV]),
           "GEMINI_API_KEY",
@@ -880,55 +779,7 @@ export function buildGoogleAntigravityCliBackend(
           "GOOGLE_CLOUD_PROJECT",
           "GOOGLE_CLOUD_PROJECT_ID",
         ],
-        beforeExecution: async () => {
-          priorConversationId = await resolveCachedConversationId({
-            cachePath: conversationCachePath,
-            cwd,
-          });
-          stagedAtMs = Date.now();
-        },
-        captureSessionId: async (captureCtx: { cwd: string; executionMode?: string }) => {
-          // Restricted runs deliberately use a fresh, private agy
-          // conversation. Do not bind that transient conversation into the
-          // user's OpenClaw session; doing so would make a later unrestricted
-          // turn resume a conversation created under the exact-cap guard.
-          if (cap || captureCtx.executionMode === "side-question") return;
-          const conversationId = await resolveCachedConversationId({
-            cachePath: conversationCachePath,
-            cwd: captureCtx.cwd,
-          });
-          if (!conversationId) {
-            throw new Error(`Antigravity did not publish a conversation id for ${captureCtx.cwd}`);
-          }
-          if (conversationId === priorConversationId) {
-            throw new Error(`Antigravity did not create a new conversation for ${captureCtx.cwd}`);
-          }
-          const conversationPath = path.join(
-            userDataDir,
-            "conversations",
-            `${conversationId}.db`,
-          );
-          let conversationStat;
-          try {
-            conversationStat = await fs.stat(conversationPath);
-          } catch (error) {
-            if (isNodeError(error) && error.code === "ENOENT") {
-              throw new Error(
-                `Antigravity conversation ${conversationId} has no SQLite state`,
-                { cause: error },
-              );
-            }
-            throw error;
-          }
-          if (
-            !conversationStat.isFile() ||
-            (stagedAtMs > 0 && conversationStat.mtimeMs < stagedAtMs - 2000)
-          ) {
-            throw new Error(`Antigravity conversation ${conversationId} is not current`);
-          }
-          return conversationId;
-        },
-      } as any;
+      };
     },
     config: (() => {
       // Point openclaw at `node <wrapper>` instead of raw agy so the
@@ -948,6 +799,7 @@ export function buildGoogleAntigravityCliBackend(
         DEFAULT_PRINT_TIMEOUT,
         "--output-format",
         "stream-json",
+        "--disable-slash-commands",
         "--dangerously-skip-permissions",
       ],
       resumeArgs: [
@@ -960,6 +812,7 @@ export function buildGoogleAntigravityCliBackend(
         DEFAULT_PRINT_TIMEOUT,
         "--output-format",
         "stream-json",
+        "--disable-slash-commands",
         "--dangerously-skip-permissions",
       ],
       output: "jsonl",
@@ -972,7 +825,13 @@ export function buildGoogleAntigravityCliBackend(
       imagePathScope: "workspace",
       modelArg: "--model",
       modelAliases: GOOGLE_ANTIGRAVITY_MODEL_ALIASES,
-      systemPromptWhen: "first",
+      // agy has no system-prompt flag. The wrapper consumes this one and turns
+      // the file into always-on agy rules in the run's private directory, so
+      // OpenClaw's system prompt (including the workspace bootstrap files)
+      // reaches agy on every turn. Without a transport, OpenClaw also drops
+      // the agy session whenever its system prompt changes.
+      systemPromptFileArg: SYSTEM_PROMPT_FILE_ARG,
+      systemPromptWhen: "always",
       sessionMode: "existing",
       serialize: true,
       };
